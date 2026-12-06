@@ -98,7 +98,7 @@ def test_naive_quicktime_creation_date_is_skipped():
         "video",
         {
             "QuickTime:UserData:CreationDate": "2026:05:03 09:00:00",
-            "QuickTime:CreateDate": "2026:05:03 14:30:25",
+            "QuickTime:CreateDate": "2026:05:03 06:30:25",
         },
     )
     assert info.source_tag == "QuickTime:CreateDate"
@@ -137,20 +137,22 @@ def test_exif_datetime_original_precedes_quicktime_create_date_for_video():
 CAMERA_MP4 = {"QuickTime:CreateDate": "2026:05:03 06:30:25"}
 
 
-def test_naive_camera_mp4_is_kept_as_is():
+def test_naive_quicktime_create_date_defaults_to_utc():
     info = resolve("video", CAMERA_MP4)
+    assert info.capture_time == datetime(2026, 5, 3, 14, 30, 25)
+    assert info.source_tag == "QuickTime:CreateDate"
+
+
+def test_assume_video_local_keeps_naive_quicktime_wall_clock():
+    info = resolve("video", CAMERA_MP4, assume_video_local=True)
     assert info.capture_time == datetime(2026, 5, 3, 6, 30, 25)
 
 
-def test_assume_video_utc_converts_naive_quicktime_create_date():
-    info = resolve("video", CAMERA_MP4, assume_video_utc=True)
-    assert info.capture_time == datetime(2026, 5, 3, 14, 30, 25)
-
-
 @pytest.mark.parametrize("key", ["QuickTime:Track1:MediaCreateDate", "QuickTime:Track2:TrackCreateDate"])
-def test_assume_video_utc_applies_to_track_dates(key):
-    info = resolve("video", {key: "2026:05:03 06:30:25"}, assume_video_utc=True)
-    assert info.capture_time == datetime(2026, 5, 3, 14, 30, 25)
+def test_naive_track_dates_default_to_utc(key):
+    record = {key: "2026:05:03 06:30:25"}
+    assert resolve("video", record).capture_time == datetime(2026, 5, 3, 14, 30, 25)
+    assert resolve("video", record, assume_video_local=True).capture_time == datetime(2026, 5, 3, 6, 30, 25)
 
 
 def test_track_dates_use_first_valid_track():
@@ -161,16 +163,35 @@ def test_track_dates_use_first_valid_track():
             "QuickTime:Track2:MediaCreateDate": "2026:05:03 06:30:25",
         },
     )
-    assert info.capture_time == datetime(2026, 5, 3, 6, 30, 25)
+    assert info.capture_time == datetime(2026, 5, 3, 14, 30, 25)
 
 
-def test_assume_video_utc_ignores_photos_and_other_tags():
-    photo = resolve("photo", {"EXIF:ExifIFD:DateTimeOriginal": "2026:05:03 06:30:25"}, assume_video_utc=True)
-    video = resolve(
-        "video", {"QuickTime:UserData:DateTimeOriginal": "2026:05:03 06:30:25"}, assume_video_utc=True
+@pytest.mark.parametrize("assume_video_local", [False, True])
+def test_other_naive_tags_keep_wall_clock_under_either_setting(assume_video_local):
+    photo = resolve(
+        "photo", {"EXIF:ExifIFD:DateTimeOriginal": "2026:05:03 06:30:25"}, assume_video_local=assume_video_local
+    )
+    quicktime_original = resolve(
+        "video", {"QuickTime:UserData:DateTimeOriginal": "2026:05:03 06:30:25"}, assume_video_local=assume_video_local
+    )
+    exif_original = resolve(
+        "video", {"EXIF:ExifIFD:DateTimeOriginal": "2026:05:03 06:30:25"}, assume_video_local=assume_video_local
     )
     assert photo.capture_time == datetime(2026, 5, 3, 6, 30, 25)
-    assert video.capture_time == datetime(2026, 5, 3, 6, 30, 25)
+    assert quicktime_original.capture_time == datetime(2026, 5, 3, 6, 30, 25)
+    assert exif_original.capture_time == datetime(2026, 5, 3, 6, 30, 25)
+
+
+@pytest.mark.parametrize("assume_video_local", [False, True])
+def test_explicit_zones_ignore_assume_video_local(assume_video_local):
+    keys = resolve(
+        "video", {"QuickTime:Keys:CreationDate": "2026:05:03 14:30:25+02:00"}, assume_video_local=assume_video_local
+    )
+    utc = resolve(
+        "video", {"QuickTime:CreateDate": "2026:05:03 06:30:25Z"}, assume_video_local=assume_video_local
+    )
+    assert keys.capture_time == datetime(2026, 5, 3, 14, 30, 25)
+    assert utc.capture_time == datetime(2026, 5, 3, 14, 30, 25)
 
 
 def test_missing_metadata_without_fallback():

@@ -26,8 +26,9 @@ VIDEO_PRIORITY = (
 )
 # Only trusted when it carries an explicit zone.
 ZONE_REQUIRED_TAGS = frozenset({"QuickTime:CreationDate"})
-# Naive values of these tags are UTC when assume_video_utc is set.
-ASSUME_UTC_TAGS = frozenset(
+# Naive values of these video tags are UTC (the QuickTime convention, and what
+# phones write) unless assume_video_local is set for cameras storing local time.
+NAIVE_UTC_VIDEO_TAGS = frozenset(
     {"QuickTime:CreateDate", "QuickTime:MediaCreateDate", "QuickTime:TrackCreateDate"}
 )
 CONTENT_ID_TAGS = (
@@ -116,7 +117,7 @@ def _to_local(utc_wall_clock: datetime, local_tz: tzinfo | None) -> datetime:
 
 
 def _metadata_time(
-    kind: MediaKind, record: Record, assume_video_utc: bool, local_tz: tzinfo | None
+    kind: MediaKind, record: Record, assume_video_local: bool, local_tz: tzinfo | None
 ) -> tuple[datetime, str] | None:
     priority = PHOTO_PRIORITY if kind == "photo" else VIDEO_PRIORITY
     for tag in priority:
@@ -128,9 +129,9 @@ def _metadata_time(
                 continue
             utc = parsed.zone == "utc" or (
                 parsed.zone == "naive"
-                and assume_video_utc
+                and not assume_video_local
                 and kind == "video"
-                and tag in ASSUME_UTC_TAGS
+                and tag in NAIVE_UTC_VIDEO_TAGS
             )
             wall_clock = _to_local(parsed.wall_clock, local_tz) if utc else parsed.wall_clock
             return wall_clock, tag
@@ -147,7 +148,7 @@ def resolve_capture(
     kind: MediaKind,
     record: Record,
     *,
-    assume_video_utc: bool = False,
+    assume_video_local: bool = False,
     fallback_mtime: bool = False,
     local_tz: tzinfo | None = None,
 ) -> CaptureInfo:
@@ -159,7 +160,7 @@ def resolve_capture(
     subsec = _first_text(record, ("EXIF:SubSecTimeOriginal",))
     content_identifier = _first_text(record, CONTENT_ID_TAGS)
 
-    found = _metadata_time(kind, record, assume_video_utc, local_tz)
+    found = _metadata_time(kind, record, assume_video_local, local_tz)
     if found is not None:
         capture_time, tag = found
         return CaptureInfo(
@@ -190,7 +191,7 @@ def _exiftool_reader(paths: Sequence[Path]) -> dict[Path, Record]:
 def resolve_captures(
     paths: Sequence[Path],
     *,
-    assume_video_utc: bool = False,
+    assume_video_local: bool = False,
     fallback_mtime: bool = False,
     local_tz: tzinfo | None = None,
     reader: Reader = _exiftool_reader,
@@ -213,7 +214,7 @@ def resolve_captures(
             path,
             kinds[path],
             records[path],
-            assume_video_utc=assume_video_utc,
+            assume_video_local=assume_video_local,
             fallback_mtime=fallback_mtime,
             local_tz=local_tz,
         )

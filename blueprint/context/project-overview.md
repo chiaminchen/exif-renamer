@@ -1,6 +1,6 @@
 # exif-renamer - Project Overview
 
-<!-- blueprint:source-hash 9e3e294a11308583d61d1d0212a7f887c66d98d2f0c04becce4e1b4ddf1d9568 -->
+<!-- blueprint:source-hash 9498b778b9efdc1b84dd19580a600317370328c19d3576159f05d507397e049c -->
 
 > A safe, local Python CLI that renames photos and videos to
 > `YYYY-MM-DD_HHMMSS_NN.<ext>` from their embedded capture time, in place or
@@ -95,9 +95,16 @@ which together deliver the first end-to-end CLI slice.
   `QuickTime:TrackCreateDate`.
 - Reject invalid or zero timestamps (`0000:00:00 00:00:00`).
 - Explicit offset: keep the recorded local wall-clock time. `Z`: convert to the
-  machine's local timezone. Naive: keep wall-clock as-is, unless
-  `--assume-video-utc`, which treats naive `QuickTime:CreateDate`,
-  `MediaCreateDate`, `TrackCreateDate` as UTC.
+  machine's local timezone.
+- Naive `QuickTime:CreateDate`, `MediaCreateDate`, `TrackCreateDate` on
+  videos: UTC by default, converted to local time; `--assume-video-local`
+  keeps their wall-clock time instead (cameras storing local time). Basis:
+  1,616 of 1,636 such real videos were phone recordings storing UTC.
+- Other naive values (photo EXIF/XMP, `QuickTime:DateTimeOriginal`,
+  `EXIF:DateTimeOriginal` in videos): wall-clock as-is under either flag.
+- Known limits: messaging-app re-encodes (such as 540x960 iOS re-encodes)
+  carry the re-encode time, not capture time; UTC-only videos convert to the
+  machine's timezone (no `--timezone` override in MVP).
 - Missing metadata: `skipped (missing metadata)` by default; with
   `--fallback-mtime`, use filesystem `mtime` directly (no filename parsing).
 - Live Photo tags read: `Apple:`, `QuickTime:`, `Keys:ContentIdentifier`.
@@ -226,7 +233,7 @@ CLI only.
 - `exif-renamer <dir> [<dir> ...]` - in-place rename
 - `exif-renamer <dir> [<dir> ...] -o <dest>` - consolidate
 - Options: `-r/--recursive`, `-o/--output <dest>`, `--copy` (requires `-o`),
-  `--dry-run`, `--assume-video-utc`, `--fallback-mtime`
+  `--dry-run`, `--assume-video-local`, `--fallback-mtime`
 - Output: `old_path -> new_path` per operation labeled with mode (and dry-run);
   summary counts; skipped files with reasons; errors; sidecar warnings; rename
   log path on real runs.
@@ -251,8 +258,11 @@ filename date parsing, date-based folders.
 
 ## Open questions
 
-- Feature 1 (pytest harness) is already set up (`uv run pytest` passes) but is
-  not checked in `build-plan.md`.
+- Feature 2 (completed) still implements the earlier naive-video default and
+  the `assume_video_utc` parameter; the plan now requires the UTC default with
+  `--assume-video-local`. This needs a `/fix` before feature 4 wires the flags.
+- `build-plan.md` item 2 still names `--assume-video-utc`; it is kept as the
+  record of what was built and is superseded by `project-plan.md`.
 - The rename log records completed operations only. A crash between the two
   phases of a two-phase rename can leave a temporary name that the log does not
   show; the plans do not say how it is reported or recovered.

@@ -58,8 +58,10 @@ camera files, and messaging-app downloads (such as LINE) from the terminal.
     prioritizing timezone-aware Apple `Keys:CreationDate` for iPhone `MOV` files
     so videos align with co-captured `HEIC` photos, and reading Apple
     `ContentIdentifier` tags for Live Photo pairing.
-  - Handle video timezone nuances explicitly, including `--assume-video-utc` for
-    devices that write UTC into naive QuickTime timestamp tags.
+  - Handle video timezone nuances explicitly: naive QuickTime timestamp tags
+    are read as UTC by default (the QuickTime convention, and what phones
+    write), with `--assume-video-local` for cameras that store local time in
+    them.
 - **Directory scope control and multi-folder consolidation**:
   - Accept one or more source directories (`<directory> [<directory> ...]`).
   - Scan only the top level of each source directory by default; support
@@ -126,11 +128,22 @@ camera files, and messaging-app downloads (such as LINE) from the terminal.
      local capture time (including during travel) and aligning iPhone `MOV` with
      `HEIC`.
    - **Explicit `Z` (UTC)**: convert to the machine's current local timezone.
-   - **Naive timestamp (no timezone suffix)**: preserve wall-clock time as-is by
-     default (avoids shifting camera `MP4` files that store local time in
-     `QuickTime:CreateDate`). When `--assume-video-utc` is passed, interpret
-     naive QuickTime video tags (`QuickTime:CreateDate`, `MediaCreateDate`,
-     `TrackCreateDate`) as UTC and convert them to local time.
+   - **Naive QuickTime video tags** (`QuickTime:CreateDate`,
+     `MediaCreateDate`, `TrackCreateDate`): interpret as UTC and convert to
+     local time by default. When `--assume-video-local` is passed, preserve
+     their wall-clock time as-is instead (for cameras that store local time in
+     these tags).
+   - **Other naive timestamps** (photo EXIF/XMP tags,
+     `QuickTime:DateTimeOriginal`, `EXIF:DateTimeOriginal` in videos):
+     preserve wall-clock time as-is, unaffected by either flag.
+   - Rationale (checked on 2026-12-06 against 15,813 of the author's real
+     files): 1,616 of 1,636 videos whose capture time came from a naive
+     QuickTime tag were phone recordings storing UTC, off by exactly 8 hours
+     under the previous wall-clock default. No camera `MP4` was present.
+   - Accepted limitation: videos re-encoded by messaging apps (for example
+     540x960 iOS re-encodes) carry the re-encode time in naive QuickTime
+     tags, not the original capture time; neither the UTC default nor
+     `--assume-video-local` can recover it.
    - Accepted MVP limitation: UTC-only videos recorded in a different travel
      timezone convert to the machine's local timezone; an explicit `--timezone`
      override is deferred as a post-MVP enhancement.
@@ -314,7 +327,8 @@ Not applicable. Personal local utility CLI.
     - `-o` / `--output <dest>`: consolidate into `<dest>` (move by default)
     - `--copy`: copy instead of move in consolidation mode (requires `-o`)
     - `--dry-run`: preview all planned operations without modifying disk
-    - `--assume-video-utc`: treat naive QuickTime video timestamps as UTC
+    - `--assume-video-local`: treat naive QuickTime video timestamps as local
+      time instead of UTC (for cameras that store local time)
     - `--fallback-mtime`: fall back to local filesystem `mtime` when embedded
       capture metadata is missing (off by default)
 - Clear, scannable stdout output:
@@ -391,7 +405,10 @@ Not applicable. Personal local utility CLI.
 - Default single-level scan, optional `-r`/`--recursive`, `--dry-run` preview,
   never overwrite, idempotent re-runs, and local `exiftool` (`brew install
   exiftool`) via Python standard library batch calls (`-@ -` stdin argfiles)
-  with explicit video timezone rules and `--assume-video-utc`.
+  with explicit video timezone rules and `--assume-video-local`.
+- Naive QuickTime video timestamps default to UTC; `--assume-video-local`
+  opts out per run. This replaces the earlier `--assume-video-utc` opt-in,
+  which never shipped in a CLI release.
 - MVP is CLI only, for the author's own use. A native macOS (SwiftUI) GUI is
   a possible later addition if family members need it, so core planning and
   execution logic must stay independent of the CLI layer.
