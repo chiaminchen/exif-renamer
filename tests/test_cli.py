@@ -42,7 +42,7 @@ def contents(directory):
 
 def run(media, tmp_path, records, **kwargs):
     reader = FakeReader(records)
-    code = cli.run(media, reader=reader, log_dir=tmp_path / "logs", now=NOW, **kwargs)
+    code = cli.run([media], reader=reader, log_dir=tmp_path / "logs", now=NOW, **kwargs)
     return code, reader
 
 
@@ -100,7 +100,7 @@ def test_flags_reach_capture_resolution(media, tmp_path, monkeypatch):
         return []
 
     monkeypatch.setattr(cli, "resolve_captures", fake_resolve)
-    cli.run(media, reader=FakeReader({}), log_dir=tmp_path / "logs", now=NOW, dry_run=True,
+    cli.run([media], reader=FakeReader({}), log_dir=tmp_path / "logs", now=NOW, dry_run=True,
             assume_video_local=True, fallback_mtime=True)
 
     assert seen["assume_video_local"] is True
@@ -182,7 +182,7 @@ def test_missing_exiftool_exits_one_with_hint(media, tmp_path, capsys, monkeypat
         raise ExiftoolNotFoundError()
 
     monkeypatch.setattr(cli, "ensure_exiftool", missing)
-    code = cli.run(media, log_dir=tmp_path / "logs", now=NOW)
+    code = cli.run([media], log_dir=tmp_path / "logs", now=NOW)
 
     assert code == 1
     assert INSTALL_HINT in capsys.readouterr().err
@@ -217,24 +217,50 @@ def test_main_rejects_missing_directory(tmp_path):
     assert exc.value.code == 2
 
 
-def test_main_rejects_second_directory(tmp_path):
+@pytest.mark.parametrize("kind", ["missing", "file", "library"])
+def test_main_rejects_an_invalid_second_source_before_touching_the_first(media, tmp_path, monkeypatch, capsys, kind):
+    write(media, "IMG_1.JPG")
+    if kind == "missing":
+        bad, message = tmp_path / "nope", f"not a directory: {tmp_path / 'nope'}"
+    elif kind == "file":
+        bad, message = media / "IMG_1.JPG", f"not a directory: {media / 'IMG_1.JPG'}"
+    else:
+        bad = tmp_path / "Photos Library.photoslibrary"
+        bad.mkdir()
+        message = f"refusing to rename inside application library: {bad}"
+    monkeypatch.setattr(cli, "run", lambda *a, **k: pytest.fail("run must not be called"))
+
     with pytest.raises(SystemExit) as exc:
-        cli.main([str(tmp_path), str(tmp_path)])
+        cli.main([str(media), str(bad)])
+
     assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+    assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
+
+
+def test_main_passes_every_source_resolved(tmp_path, monkeypatch):
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "b")
+    seen = {}
+    monkeypatch.setattr(cli, "run", lambda directories, **kwargs: seen.update(directories=directories) or 0)
+
+    assert cli.main([str(tmp_path / "a" / ".." / "a"), str(tmp_path / "link")]) == 0
+    assert seen["directories"] == [tmp_path / "a", tmp_path / "b"]
 
 
 def test_main_runs_with_parsed_flags(media, monkeypatch):
     seen = {}
 
-    def fake_run(directory, **kwargs):
-        seen.update(kwargs, directory=directory)
+    def fake_run(directories, **kwargs):
+        seen.update(kwargs, directories=directories)
         return 0
 
     monkeypatch.setattr(cli, "run", fake_run)
 
     assert cli.main([str(media), "--dry-run", "--fallback-mtime"]) == 0
     assert seen == {
-        "directory": media,
+        "directories": [media],
         "recursive": False,
         "dry_run": True,
         "assume_video_local": False,
@@ -244,7 +270,7 @@ def test_main_runs_with_parsed_flags(media, monkeypatch):
 
 def test_main_parses_recursive_flag(media, monkeypatch):
     seen = {}
-    monkeypatch.setattr(cli, "run", lambda directory, **kwargs: seen.update(kwargs) or 0)
+    monkeypatch.setattr(cli, "run", lambda directories, **kwargs: seen.update(kwargs) or 0)
 
     assert cli.main(["-r", str(media)]) == 0
     assert seen["recursive"] is True
@@ -376,3 +402,72 @@ def test_unreadable_root_exits_one_and_touches_nothing(media, tmp_path, capsys):
     log_path = tmp_path / "logs" / "20261206-090507.csv"
     assert log_path.read_text().strip() == "operation,source,target"
     assert f"rename log: {log_path}" in captured.out
+
+
+@pytest.fixture
+def two_sources(tmp_path):
+    day1, day2 = tmp_path / "day1", tmp_path / "day2"
+    day1.mkdir()
+    day2.mkdir()
+    write(day1, "IMG_1.JPG")
+    write(day2, "IMG_2.JPG")
+    return day1, day2
+
+
+def test_two_sources_are_renamed_in_place_with_their_own_slots(two_sources, tmp_path, capsys):
+    day1, day2 = two_sources
+    reader = FakeReader(TREE_RECORDS)
+
+    code = cli.run([day2, day1], reader=reader, log_dir=tmp_path / "logs", now=NOW)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert len(reader.calls) == 1
+    assert contents(day1) == {"2024-05-03_143025_00.jpg": "IMG_1.JPG"}
+    assert contents(day2) == {"2024-05-03_143025_00.jpg": "IMG_2.JPG"}
+    assert out.count("Summary: ") == 1
+    assert "Summary: 2 renamed, 0 unchanged" in out
+    with (tmp_path / "logs" / "20261206-090507.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert rows[1:] == [
+        ["rename", str(day1 / "IMG_1.JPG"), str(day1 / "2024-05-03_143025_00.jpg")],
+        ["rename", str(day2 / "IMG_2.JPG"), str(day2 / "2024-05-03_143025_00.jpg")],
+    ]
+
+
+def test_same_source_twice_renames_each_file_once(two_sources, tmp_path, capsys):
+    day1, _ = two_sources
+    (tmp_path / "alias").symlink_to(day1)
+    reader = FakeReader(TREE_RECORDS)
+
+    code = cli.run([day1, tmp_path / "alias", day1], reader=reader, log_dir=tmp_path / "logs", now=NOW)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert reader.calls == [[day1 / "IMG_1.JPG"]]
+    assert contents(day1) == {"2024-05-03_143025_00.jpg": "IMG_1.JPG"}
+    assert "Summary: 1 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 0 errors" in out
+
+
+def test_nested_source_under_recursive_is_renamed_once(tree, tmp_path, capsys):
+    reader = FakeReader(TREE_RECORDS)
+
+    code = cli.run([tree / "sub", tree], recursive=True, reader=reader, log_dir=tmp_path / "logs", now=NOW)
+
+    assert code == 0
+    assert reader.calls == [[tree / "IMG_1.JPG", tree / "sub" / "IMG_2.JPG"]]
+    assert contents(tree / "sub") == {"2024-05-03_143025_00.jpg": "IMG_2.JPG"}
+    assert "Summary: 2 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 0 errors" in capsys.readouterr().out
+
+
+def test_descendant_given_shorter_than_its_ancestor_alias_is_renamed_once(tree, tmp_path, capsys, firmlink_of):
+    ancestor = firmlink_of(tree)
+    reader = FakeReader(TREE_RECORDS)
+
+    code = cli.run([ancestor, tree / "sub"], recursive=True, reader=reader, log_dir=tmp_path / "logs", now=NOW)
+
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert len(reader.calls[0]) == 2
+    assert contents(tree / "sub") == {"2024-05-03_143025_00.jpg": "IMG_2.JPG"}
+    assert "Summary: 2 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 0 errors" in captured.out

@@ -9,6 +9,7 @@ from exif_renamer.scan import (
     library_containing,
     match_sidecars,
     scan_directory,
+    scan_sources,
     scan_tree,
 )
 
@@ -207,3 +208,108 @@ def test_sidecar_matching_scales_to_large_folders(tmp_path):
 
     assert len(warnings) == 5000
     assert warnings[0] == SidecarWarning(sidecars[0], media[0])
+
+
+def scanned(sources):
+    return [(source.root, [scan.directory for scan in source.tree.scans]) for source in sources]
+
+
+@pytest.fixture
+def nested(tmp_path):
+    for sub in ("trip/day1", "trip/.private/day2", "other"):
+        (tmp_path / sub).mkdir(parents=True)
+    return tmp_path
+
+
+def test_sources_are_each_scanned(nested):
+    trip, other = nested / "trip", nested / "other"
+
+    sources = scan_sources([trip, other], recursive=False)
+
+    assert scanned(sources) == [(other, [other]), (trip, [trip])]
+
+
+def test_same_root_twice_is_scanned_once(nested):
+    other = nested / "other"
+    (nested / "alias").symlink_to(other)
+
+    sources = scan_sources([other, other, (nested / "alias").resolve()], recursive=True)
+
+    assert scanned(sources) == [(other, [other])]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_recursive_drops_nested_source_covered_by_its_ancestor(nested, order):
+    trip, day1 = nested / "trip", nested / "trip" / "day1"
+
+    sources = scan_sources([trip, day1][::order], recursive=True)
+
+    assert scanned(sources) == [(trip, [trip, day1])]
+
+
+def test_without_recursive_nested_source_is_scanned_on_its_own(nested):
+    trip, day1 = nested / "trip", nested / "trip" / "day1"
+
+    sources = scan_sources([day1, trip], recursive=False)
+
+    assert scanned(sources) == [(trip, [trip]), (day1, [day1])]
+
+
+def test_recursive_keeps_nested_source_its_ancestor_does_not_reach(nested):
+    trip, day2 = nested / "trip", nested / "trip" / ".private" / "day2"
+
+    sources = scan_sources([trip, day2], recursive=True)
+
+    assert scanned(sources) == [(trip, [trip, trip / "day1"]), (day2, [day2])]
+
+
+def test_case_variant_of_a_root_is_scanned_once(nested):
+    other = nested / "other"
+    variant = nested / "OTHER"
+    if not variant.exists():
+        pytest.skip("case-sensitive filesystem")
+
+    sources = scan_sources([other, variant], recursive=False)
+
+    assert len(sources) == 1
+
+
+def test_missing_root_is_reported_by_its_scan(nested):
+    missing = nested / "missing"
+
+    sources = scan_sources([missing], recursive=True)
+
+    assert [error.path for error in sources[0].tree.errors] == [missing]
+
+
+def test_recursive_drops_descendant_when_ancestor_alias_is_spelled_deeper(nested, firmlink_of):
+    trip, day1 = firmlink_of(nested) / "trip", nested / "trip" / "day1"
+
+    sources = scan_sources([trip, day1], recursive=True)
+
+    assert scanned(sources) == [(trip, [trip, trip / "day1"])]
+
+
+@needs_permissions
+def test_unreadable_root_given_twice_is_attempted_once(nested):
+    other = nested / "other"
+    other.chmod(0o000)
+    try:
+        sources = scan_sources([other, other], recursive=True)
+    finally:
+        other.chmod(0o755)
+
+    assert [error.path for source in sources for error in source.tree.errors] == [other]
+
+
+@needs_permissions
+def test_unreadable_child_given_with_its_recursive_ancestor_is_attempted_once(nested):
+    trip, day1 = nested / "trip", nested / "trip" / "day1"
+    day1.chmod(0o000)
+    try:
+        sources = scan_sources([day1, trip], recursive=True)
+    finally:
+        day1.chmod(0o755)
+
+    assert [source.root for source in sources] == [trip]
+    assert [error.path for error in sources[0].tree.errors] == [day1]

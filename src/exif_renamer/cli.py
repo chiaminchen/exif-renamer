@@ -19,7 +19,7 @@ from exif_renamer.executor import (
 )
 from exif_renamer.exiftool import ExiftoolError, ExiftoolNotFoundError, ensure_exiftool, read_metadata
 from exif_renamer.planner import DirectoryPlan, PlannedOperation, SkippedFile, plan_directory
-from exif_renamer.scan import TreeScan, library_containing, match_sidecars, scan_tree
+from exif_renamer.scan import SourceTree, TreeScan, library_containing, match_sidecars, scan_sources
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -27,7 +27,9 @@ def _parser() -> argparse.ArgumentParser:
         prog="exif-renamer",
         description="Rename photos and videos to YYYY-MM-DD_HHMMSS_NN.<ext> from capture time.",
     )
-    parser.add_argument("directory", type=Path, help="directory to rename in place")
+    parser.add_argument(
+        "directories", nargs="+", type=Path, metavar="directory", help="directories to rename in place"
+    )
     parser.add_argument(
         "-r", "--recursive", action="store_true", help="also rename inside every subdirectory"
     )
@@ -84,24 +86,35 @@ def _execute(renames: list[PlannedOperation], log_dir: Path, now: datetime, err:
     return log.path, renamed, errors
 
 
-def _plan_tree(tree: TreeScan, captures: list[CaptureInfo], root: Path) -> DirectoryPlan:
+def _plan_sources(sources: Sequence[SourceTree], captures: list[CaptureInfo]) -> DirectoryPlan:
     """Plan each directory on its own so _NN slots never cross directories."""
     by_directory: dict[Path, list[CaptureInfo]] = defaultdict(list)
     for info in captures:
         by_directory[info.path.parent].append(info)
     operations: list[PlannedOperation] = []
     skipped: list[SkippedFile] = []
-    for scan in tree.scans:
-        plan = plan_directory(
-            by_directory[scan.directory], existing_names=scan.existing_names, source_root=root
-        )
-        operations.extend(plan.operations)
-        skipped.extend(plan.skipped)
+    for source in sources:
+        for scan in source.tree.scans:
+            plan = plan_directory(
+                by_directory[scan.directory], existing_names=scan.existing_names, source_root=source.root
+            )
+            operations.extend(plan.operations)
+            skipped.extend(plan.skipped)
     return DirectoryPlan(tuple(operations), tuple(skipped))
 
 
+def _merge(sources: Sequence[SourceTree]) -> TreeScan:
+    """One tree for reporting; sources never share a directory."""
+    trees = [source.tree for source in sources]
+    return TreeScan(
+        tuple(sorted((scan for tree in trees for scan in tree.scans), key=lambda scan: scan.directory)),
+        tuple(sorted((error for tree in trees for error in tree.errors), key=lambda error: error.path)),
+        tuple(sorted(library for tree in trees for library in tree.libraries)),
+    )
+
+
 def run(
-    directory: Path,
+    directories: Sequence[Path],
     *,
     recursive: bool = False,
     dry_run: bool = False,
@@ -113,12 +126,12 @@ def run(
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
-    """Rename a directory (and with recursive, its subtree) in place; return the exit code."""
+    """Rename directories (and with recursive, their subtrees) in place; return the exit code."""
     out = out or sys.stdout
     err = err or sys.stderr
-    directory = directory.absolute()
     try:
-        tree = scan_tree(directory, recursive=recursive)
+        sources = scan_sources([directory.resolve() for directory in directories], recursive=recursive)
+        tree = _merge(sources)
         captures = resolve_captures(
             [path for scan in tree.scans for path in scan.media],
             assume_video_local=assume_video_local,
@@ -129,7 +142,7 @@ def run(
         print(f"error: {exc}", file=err)
         return 1
 
-    plan = _plan_tree(tree, captures, directory)
+    plan = _plan_sources(sources, captures)
     renames = [op for op in plan.operations if op.operation == "rename"]
     if dry_run:
         return _report(_Outcome(plan, tree, renames, (), None, dry_run), out, err)
@@ -184,16 +197,25 @@ def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
     return 1 if errors else 0
 
 
+def _preflight(directories: Sequence[Path]) -> str | None:
+    """The first reason, in argument order, that a source cannot be used."""
+    for directory in directories:
+        if not directory.is_dir():
+            return f"not a directory: {directory}"
+        library = library_containing(directory)
+        if library is not None:
+            return f"refusing to rename inside application library: {library}"
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if not args.directory.is_dir():
-        parser.error(f"not a directory: {args.directory}")
-    library = library_containing(args.directory)
-    if library is not None:
-        parser.error(f"refusing to rename inside application library: {library}")
+    problem = _preflight(args.directories)
+    if problem is not None:
+        parser.error(problem)
     return run(
-        args.directory,
+        [directory.resolve() for directory in args.directories],
         recursive=args.recursive,
         dry_run=args.dry_run,
         assume_video_local=args.assume_video_local,

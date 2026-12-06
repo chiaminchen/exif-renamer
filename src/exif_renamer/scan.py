@@ -2,7 +2,7 @@
 
 import os
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +39,12 @@ class TreeScan:
     scans: tuple[DirectoryScan, ...]
     errors: tuple[ScanError, ...]
     libraries: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class SourceTree:
+    root: Path
+    tree: TreeScan
 
 
 @dataclass(frozen=True)
@@ -126,6 +132,39 @@ def scan_tree(root: Path, *, recursive: bool) -> TreeScan:
         tuple(sorted(errors, key=lambda error: error.path)),
         tuple(sorted(libraries)),
     )
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def scan_sources(roots: Sequence[Path], *, recursive: bool) -> tuple[SourceTree, ...]:
+    """Scan each resolved source root so that no directory is planned twice.
+
+    Directories are identified by device and inode, so the same directory
+    spelled differently (a symlinked path, a case variant on a case-insensitive
+    volume, or a macOS firmlink such as /System/Volumes/Data/...) counts once.
+    Roots are taken shallowest first, and a root an earlier scan already listed
+    or failed to list is skipped. Because an alias can spell an ancestor deeper than its
+    descendant, a later scan that lists an earlier root also replaces it.
+    """
+    listed: set[tuple[int, int]] = set()
+    kept: list[tuple[tuple[int, int] | None, SourceTree]] = []
+    for root in sorted(roots, key=lambda path: (len(path.parts), path)):
+        root_identity = _identity(root)
+        if root_identity in listed:
+            continue
+        tree = scan_tree(root, recursive=recursive)
+        attempted = [scan.directory for scan in tree.scans] + [error.path for error in tree.errors]
+        covered = {identity for path in attempted if (identity := _identity(path)) is not None}
+        kept = [(identity, source) for identity, source in kept if identity not in covered]
+        kept.append((root_identity, SourceTree(root, tree)))
+        listed |= covered
+    return tuple(source for _, source in kept)
 
 
 def match_sidecars(renamed_sources: Iterable[Path], sidecars: Iterable[Path]) -> list[SidecarWarning]:
