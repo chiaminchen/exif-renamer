@@ -213,7 +213,124 @@ def test_main_runs_with_parsed_flags(media, monkeypatch):
     assert cli.main([str(media), "--dry-run", "--fallback-mtime"]) == 0
     assert seen == {
         "directory": media,
+        "recursive": False,
         "dry_run": True,
         "assume_video_local": False,
         "fallback_mtime": True,
     }
+
+
+def test_main_parses_recursive_flag(media, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "run", lambda directory, **kwargs: seen.update(kwargs) or 0)
+
+    assert cli.main(["-r", str(media)]) == 0
+    assert seen["recursive"] is True
+    assert cli.main(["--recursive", str(media)]) == 0
+
+
+@pytest.mark.parametrize("flags", [[], ["-r"]])
+@pytest.mark.parametrize("inside", [False, True])
+def test_main_refuses_library_targets(tmp_path, monkeypatch, capsys, flags, inside):
+    library = tmp_path / "Photos Library.photoslibrary"
+    (library / "originals").mkdir(parents=True)
+    target = library / "originals" if inside else library
+    monkeypatch.setattr(cli, "run", lambda *a, **k: pytest.fail("run must not be called"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*flags, str(target)])
+
+    assert exc.value.code == 2
+    assert f"refusing to rename inside application library: {library.resolve()}" in capsys.readouterr().err
+
+
+@pytest.fixture
+def tree(media):
+    (media / "sub").mkdir()
+    write(media, "IMG_1.JPG")
+    write(media / "sub", "IMG_2.JPG")
+    return media
+
+
+TREE_RECORDS = {"IMG_1.JPG": photo(), "IMG_2.JPG": photo()}
+
+
+def test_recursive_renames_each_directory_with_its_own_slots(tree, tmp_path, capsys):
+    code, reader = run(tree, tmp_path, TREE_RECORDS, recursive=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert len(reader.calls) == 1
+    assert (tree / "2024-05-03_143025_00.jpg").read_text() == "IMG_1.JPG"
+    assert (tree / "sub" / "2024-05-03_143025_00.jpg").read_text() == "IMG_2.JPG"
+    assert "Summary: 2 renamed, 0 unchanged" in out
+    with (tmp_path / "logs" / "20261206-090507.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert rows[1:] == [
+        ["rename", str(tree / "IMG_1.JPG"), str(tree / "2024-05-03_143025_00.jpg")],
+        ["rename", str(tree / "sub" / "IMG_2.JPG"), str(tree / "sub" / "2024-05-03_143025_00.jpg")],
+    ]
+
+
+def test_without_recursive_subdirectories_are_untouched(tree, tmp_path, capsys):
+    code, _ = run(tree, tmp_path, TREE_RECORDS)
+
+    assert code == 0
+    assert (tree / "sub" / "IMG_2.JPG").read_text() == "IMG_2.JPG"
+    assert "Summary: 1 renamed" in capsys.readouterr().out
+
+
+def test_recursive_dry_run_changes_nothing(tree, tmp_path, capsys):
+    code, _ = run(tree, tmp_path, TREE_RECORDS, recursive=True, dry_run=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert (tree / "IMG_1.JPG").exists() and (tree / "sub" / "IMG_2.JPG").exists()
+    assert not (tmp_path / "logs").exists()
+    assert f"[in-place, dry-run] {tree / 'sub' / 'IMG_2.JPG'} -> {tree / 'sub' / '2024-05-03_143025_00.jpg'}" in out
+    assert "Summary: 2 would rename" in out
+
+
+def test_hidden_and_appledouble_files_are_untouched_and_ignored(media, tmp_path, capsys):
+    write(media, "IMG_1.JPG", "._IMG_1.JPG", ".hidden.jpg")
+
+    code, reader = run(media, tmp_path, {"IMG_1.JPG": photo()})
+
+    assert code == 0
+    assert reader.calls == [[media / "IMG_1.JPG"]]
+    assert (media / "._IMG_1.JPG").read_text() == "._IMG_1.JPG"
+    assert (media / ".hidden.jpg").read_text() == ".hidden.jpg"
+    assert "0 skipped (missing metadata), 2 ignored, 0 errors" in capsys.readouterr().out
+
+
+def test_recursive_skips_library_packages(tree, tmp_path, capsys):
+    originals = tree / "Photos Library.photoslibrary" / "originals"
+    originals.mkdir(parents=True)
+    write(originals, "IMG_3.JPG")
+
+    code, reader = run(tree, tmp_path, TREE_RECORDS | {"IMG_3.JPG": photo()}, recursive=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert originals / "IMG_3.JPG" not in reader.calls[0]
+    assert contents(originals) == {"IMG_3.JPG": "IMG_3.JPG"}
+    assert f"skipped (library): {tree / 'Photos Library.photoslibrary'}" in out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unreadable_subdirectory_exits_one_but_others_are_renamed(tree, tmp_path, capsys):
+    locked = tree / "locked"
+    locked.mkdir()
+    write(locked, "IMG_9.JPG")
+    locked.chmod(0o000)
+    try:
+        code, _ = run(tree, tmp_path, TREE_RECORDS, recursive=True)
+    finally:
+        locked.chmod(0o755)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert f"error: {locked}: " in captured.err
+    assert (tree / "sub" / "2024-05-03_143025_00.jpg").read_text() == "IMG_2.JPG"
+    assert (locked / "IMG_9.JPG").exists()
+    assert "Summary: 2 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 1 errors" in captured.out

@@ -13,6 +13,6 @@ earliest usable end-to-end CLI slice. Implementation details live in each
 
 ## Milestone 2 - Recursive Scanning, Multi-Folder Consolidation, and Packaging Polish
 
-- [ ] 5. **Recursive directory mode and filesystem edge-case hardening** - Add `-r` / `--recursive` subdirectory traversal with per-directory sequence scoping, safe skipping of hidden files, `._*` AppleDouble files, and symlinks, and reliable exit codes on partial errors.
+- [x] 5. **Recursive directory mode and filesystem edge-case hardening** - Add `-r` / `--recursive` subdirectory traversal with per-directory sequence scoping, safe skipping of hidden files, `._*` AppleDouble files, and symlinks, and reliable exit codes on partial errors.
 - [ ] 6. **Multi-folder input, consolidation mode, and duplicate detection** - Support multiple source directories in the CLI (in-place per directory by default) and `-o` / `--output <dest>` consolidation mode (default move, optional `--copy`, preflight path validation and deduplication, source/destination overlap protection, exact file-size + SHA-256 duplicate skipping across `<dest>` and source batches, and cross-device safe temp-file transfers with timestamp preservation), with move and copy operations recorded in the rename log.
 - [ ] 7. **Documentation and CLI packaging polish** - Write a complete `README.md` (covering `brew install exiftool`, in-place and consolidation usage, `--fallback-mtime`, supported formats, and safety rules) and finalize `pyproject.toml` metadata for clean `uv build` and local CLI installation.

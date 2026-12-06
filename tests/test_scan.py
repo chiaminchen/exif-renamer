@@ -1,4 +1,17 @@
-from exif_renamer.scan import SidecarWarning, match_sidecars, scan_directory
+import os
+
+import pytest
+
+from exif_renamer.scan import (
+    ScanError,
+    SidecarWarning,
+    library_containing,
+    match_sidecars,
+    scan_directory,
+    scan_tree,
+)
+
+needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
 
 
 def touch(directory, *names):
@@ -42,6 +55,100 @@ def test_symlink_to_directory_is_ignored(tmp_path):
 def test_empty_directory(tmp_path):
     scan = scan_directory(tmp_path)
     assert (scan.media, scan.sidecars, scan.existing_names, scan.ignored) == ((), (), (), 0)
+    assert scan.directory == tmp_path
+
+
+def test_hidden_and_appledouble_files_are_ignored_but_keep_their_names(tmp_path):
+    touch(tmp_path, ".hidden.jpg", "._IMG_1.JPG", "._IMG_1.AAE", ".IMG_1.xmp", "IMG_1.JPG")
+
+    scan = scan_directory(tmp_path)
+
+    assert scan.media == (tmp_path / "IMG_1.JPG",)
+    assert scan.sidecars == ()
+    assert scan.ignored == 4
+    assert set(scan.existing_names) == {".hidden.jpg", "._IMG_1.JPG", "._IMG_1.AAE", ".IMG_1.xmp", "IMG_1.JPG"}
+
+
+def make_tree(root):
+    for sub in ("b", "a", "a/deep", ".hidden", "Photos Library.photoslibrary/originals", "Old.APLIBRARY"):
+        (root / sub).mkdir(parents=True)
+    touch(root, "top.jpg")
+    touch(root / "a", "a.jpg")
+    touch(root / "a" / "deep", "d.jpg")
+    touch(root / "b", "b.jpg")
+    touch(root / ".hidden", "h.jpg")
+    touch(root / "Photos Library.photoslibrary" / "originals", "p.heic")
+    touch(root / "Old.APLIBRARY", "o.jpg")
+    (root / "link").symlink_to(root / "b")
+
+
+def test_recursive_scan_visits_real_subdirectories_in_sorted_order(tmp_path):
+    make_tree(tmp_path)
+
+    tree = scan_tree(tmp_path, recursive=True)
+
+    assert [scan.directory for scan in tree.scans] == [
+        tmp_path, tmp_path / "a", tmp_path / "a" / "deep", tmp_path / "b"
+    ]
+    assert [m for scan in tree.scans for m in scan.media] == [
+        tmp_path / "top.jpg", tmp_path / "a" / "a.jpg", tmp_path / "a" / "deep" / "d.jpg", tmp_path / "b" / "b.jpg"
+    ]
+    assert tree.scans[0].ignored == 1  # the directory symlink
+    assert tree.errors == ()
+
+
+def test_recursive_scan_skips_library_packages(tmp_path):
+    make_tree(tmp_path)
+
+    tree = scan_tree(tmp_path, recursive=True)
+
+    assert tree.libraries == (tmp_path / "Old.APLIBRARY", tmp_path / "Photos Library.photoslibrary")
+    media = [m for scan in tree.scans for m in scan.media]
+    assert all(m.suffix != ".heic" and m.name != "o.jpg" for m in media)
+
+
+def test_non_recursive_scan_covers_only_the_root(tmp_path):
+    make_tree(tmp_path)
+
+    tree = scan_tree(tmp_path, recursive=False)
+
+    assert [scan.directory for scan in tree.scans] == [tmp_path]
+    assert tree.libraries == ()
+
+
+@needs_permissions
+def test_unreadable_subdirectory_is_an_error_and_siblings_are_scanned(tmp_path):
+    for sub in ("a", "locked", "z"):
+        (tmp_path / sub).mkdir()
+        touch(tmp_path / sub, f"{sub}.jpg")
+    locked = tmp_path / "locked"
+    locked.chmod(0o000)
+    try:
+        tree = scan_tree(tmp_path, recursive=True)
+    finally:
+        locked.chmod(0o755)
+
+    assert [scan.directory for scan in tree.scans] == [tmp_path, tmp_path / "a", tmp_path / "z"]
+    assert len(tree.errors) == 1
+    assert tree.errors[0].path == locked
+    assert isinstance(tree.errors[0], ScanError)
+
+
+def test_unreadable_root_is_an_error(tmp_path):
+    tree = scan_tree(tmp_path / "missing", recursive=True)
+
+    assert tree.scans == ()
+    assert [error.path for error in tree.errors] == [tmp_path / "missing"]
+
+
+def test_library_containing(tmp_path):
+    library = tmp_path / "Photos Library.photoslibrary"
+    (library / "originals").mkdir(parents=True)
+    (tmp_path / "plain").mkdir()
+
+    assert library_containing(library) == library.resolve()
+    assert library_containing(library / "originals") == library.resolve()
+    assert library_containing(tmp_path / "plain") is None
 
 
 def test_sidecar_matches_same_stem_case_insensitively(tmp_path):
