@@ -1,7 +1,219 @@
-from exif_renamer import main
+import csv
+import os
+from datetime import datetime
+
+import pytest
+
+from exif_renamer import cli
+from exif_renamer.exiftool import INSTALL_HINT, ExiftoolNotFoundError
+
+NOW = datetime(2026, 12, 6, 9, 5, 7)
 
 
-def test_main_prints_greeting(capsys):
-    main()
+def photo(when="2024:05:03 14:30:25"):
+    return {"EXIF:DateTimeOriginal": when}
 
-    assert capsys.readouterr().out == "Hello from exif-renamer!\n"
+
+class FakeReader:
+    def __init__(self, records):
+        self.records = records
+        self.calls = []
+
+    def __call__(self, paths):
+        self.calls.append(list(paths))
+        return {path: self.records.get(path.name, {}) for path in paths}
+
+
+@pytest.fixture
+def media(tmp_path):
+    directory = tmp_path / "media"
+    directory.mkdir()
+    return directory
+
+
+def write(directory, *names):
+    for name in names:
+        (directory / name).write_text(name)
+
+
+def contents(directory):
+    return {name: (directory / name).read_text() for name in sorted(os.listdir(directory))}
+
+
+def run(media, tmp_path, records, **kwargs):
+    reader = FakeReader(records)
+    code = cli.run(media, reader=reader, log_dir=tmp_path / "logs", now=NOW, **kwargs)
+    return code, reader
+
+
+def test_dry_run_changes_nothing_and_writes_no_log(media, tmp_path, capsys):
+    write(media, "IMG_1.JPG")
+
+    code, _ = run(media, tmp_path, {"IMG_1.JPG": photo()}, dry_run=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
+    assert not (tmp_path / "logs").exists()
+    assert f"[in-place, dry-run] {media / 'IMG_1.JPG'} -> {media / '2024-05-03_143025_00.jpg'}" in out
+    assert "Summary: 1 would rename, 0 unchanged" in out
+    assert "rename log" not in out
+
+
+def test_real_run_renames_and_logs(media, tmp_path, capsys):
+    write(media, "IMG_1.JPG", "2024-05-03_143026_00.jpg", "notes.txt")
+    records = {"IMG_1.JPG": photo(), "2024-05-03_143026_00.jpg": photo("2024:05:03 14:30:26")}
+
+    code, _ = run(media, tmp_path, records)
+
+    out = capsys.readouterr().out
+    log_path = tmp_path / "logs" / "20261206-090507.csv"
+    assert code == 0
+    assert contents(media) == {
+        "2024-05-03_143025_00.jpg": "IMG_1.JPG",
+        "2024-05-03_143026_00.jpg": "2024-05-03_143026_00.jpg",
+        "notes.txt": "notes.txt",
+    }
+    with log_path.open(newline="") as handle:
+        assert list(csv.reader(handle)) == [
+            ["operation", "source", "target"],
+            ["rename", str(media / "IMG_1.JPG"), str(media / "2024-05-03_143025_00.jpg")],
+        ]
+    assert f"[in-place] {media / 'IMG_1.JPG'} -> " in out
+    assert "Summary: 1 renamed, 1 unchanged, 0 skipped (missing metadata), 1 ignored, 0 errors" in out
+    assert f"rename log: {log_path}" in out
+
+
+def test_real_run_with_nothing_to_do_still_writes_log(media, tmp_path, capsys):
+    code, reader = run(media, tmp_path, {})
+
+    assert code == 0
+    assert reader.calls == []
+    assert (tmp_path / "logs" / "20261206-090507.csv").read_text().strip() == "operation,source,target"
+
+
+def test_flags_reach_capture_resolution(media, tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_resolve(paths, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(cli, "resolve_captures", fake_resolve)
+    cli.run(media, reader=FakeReader({}), log_dir=tmp_path / "logs", now=NOW, dry_run=True,
+            assume_video_local=True, fallback_mtime=True)
+
+    assert seen["assume_video_local"] is True
+    assert seen["fallback_mtime"] is True
+
+
+def test_fallback_mtime_renames_file_without_metadata(media, tmp_path):
+    write(media, "LINE_1.jpg")
+    stamp = datetime(2023, 1, 2, 3, 4, 5).timestamp()
+    os.utime(media / "LINE_1.jpg", (stamp, stamp))
+
+    code, _ = run(media, tmp_path, {}, fallback_mtime=True)
+
+    assert code == 0
+    assert list(contents(media)) == ["2023-01-02_030405_00.jpg"]
+
+
+def test_missing_metadata_is_skipped_with_exit_zero(media, tmp_path, capsys):
+    write(media, "IMG_1.JPG")
+
+    code, _ = run(media, tmp_path, {})
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
+    assert f"skipped (missing metadata): {media / 'IMG_1.JPG'}" in out
+    assert "1 skipped (missing metadata)" in out
+
+
+def test_read_error_exits_one(media, tmp_path, capsys):
+    write(media, "bad.jpg")
+
+    code, _ = run(media, tmp_path, {"bad.jpg": {"Error": "File format error"}})
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert f"error: {media / 'bad.jpg'}: File format error" in captured.err
+    assert "1 errors" in captured.out
+
+
+def test_rename_failure_exits_one(media, tmp_path, capsys, monkeypatch):
+    write(media, "IMG_1.JPG")
+
+    def refuse(src, dst):
+        raise OSError("read-only volume")
+
+    monkeypatch.setattr(os, "rename", refuse)
+    code, _ = run(media, tmp_path, {"IMG_1.JPG": photo()})
+
+    assert code == 1
+    assert "read-only volume" in capsys.readouterr().err
+    assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
+
+
+def test_missing_exiftool_exits_one_with_hint(media, tmp_path, capsys, monkeypatch):
+    def missing():
+        raise ExiftoolNotFoundError()
+
+    monkeypatch.setattr(cli, "ensure_exiftool", missing)
+    code = cli.run(media, log_dir=tmp_path / "logs", now=NOW)
+
+    assert code == 1
+    assert INSTALL_HINT in capsys.readouterr().err
+    assert not (tmp_path / "logs").exists()
+
+
+def test_unwritable_log_dir_aborts_before_renaming(media, tmp_path, capsys):
+    write(media, "IMG_1.JPG")
+    (tmp_path / "logs").write_text("a file, not a directory")
+
+    code, _ = run(media, tmp_path, {"IMG_1.JPG": photo()})
+
+    assert code == 1
+    assert "Cannot create rename log" in capsys.readouterr().err
+    assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
+
+
+def test_sidecar_is_reported_and_left_untouched(media, tmp_path, capsys):
+    write(media, "IMG_1.HEIC", "IMG_1.AAE")
+
+    code, _ = run(media, tmp_path, {"IMG_1.HEIC": photo()})
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert (media / "IMG_1.AAE").read_text() == "IMG_1.AAE"
+    assert f"sidecar not renamed: {media / 'IMG_1.AAE'} (media: {media / 'IMG_1.HEIC'})" in out
+
+
+def test_main_rejects_missing_directory(tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        cli.main([str(tmp_path / "nope")])
+    assert exc.value.code == 2
+
+
+def test_main_rejects_second_directory(tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        cli.main([str(tmp_path), str(tmp_path)])
+    assert exc.value.code == 2
+
+
+def test_main_runs_with_parsed_flags(media, monkeypatch):
+    seen = {}
+
+    def fake_run(directory, **kwargs):
+        seen.update(kwargs, directory=directory)
+        return 0
+
+    monkeypatch.setattr(cli, "run", fake_run)
+
+    assert cli.main([str(media), "--dry-run", "--fallback-mtime"]) == 0
+    assert seen == {
+        "directory": media,
+        "dry_run": True,
+        "assume_video_local": False,
+        "fallback_mtime": True,
+    }

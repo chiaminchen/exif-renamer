@@ -7,4 +7,20 @@
 > finding is `open` or `fixed`, then archives resolved findings with the work
 > and resets this file.
 
-_No findings recorded. `/audit` appends findings here when it finds them._
+### F-03 [P3] open - Log write failure after a completed rename is untested
+
+**File:** src/exif_renamer/executor.py:146
+**Found:** 2026-12-06 by /audit independent (scope: current; lens: tests)
+**Why it matters:** When `RenameLog.append` fails after `os.rename` has
+already succeeded, `finish` counts the op as renamed and also records the
+error `renamed, but not logged`, so the CLI prints the rename line, the error,
+and exits 1. This is the only path where the rename log and the disk
+disagree, which matters for a later undo feature built on the log. No test in
+`tests/test_executor.py` or `tests/test_cli.py` exercises it, so a regression
+(for example, dropping the op from `renamed` or losing the error) would pass
+the suite.
+**Suggested fix:** Add one executor test that monkeypatches the log's
+`_write` (or `append`) to raise `OSError` after the header, then asserts the
+file sits at its target with its original bytes, the op is in
+`result.renamed`, and one error contains `not logged`.
+**Resolution:**
