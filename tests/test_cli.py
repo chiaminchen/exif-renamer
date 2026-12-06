@@ -356,3 +356,23 @@ def test_unreadable_subdirectory_exits_one_but_others_are_renamed(tree, tmp_path
     assert (tree / "sub" / "2024-05-03_143025_00.jpg").read_text() == "IMG_2.JPG"
     assert (locked / "IMG_9.JPG").exists()
     assert "Summary: 2 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 1 errors" in captured.out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unreadable_root_exits_one_and_touches_nothing(media, tmp_path, capsys):
+    write(media, "IMG_1.JPG")
+    media.chmod(0o000)
+    try:
+        code, reader = run(media, tmp_path, {"IMG_1.JPG": photo()}, recursive=True)
+    finally:
+        media.chmod(0o755)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert f"error: {media}: " in captured.err
+    assert reader.calls == []
+    assert "Summary: 0 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 1 errors" in captured.out
+    assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
+    log_path = tmp_path / "logs" / "20261206-090507.csv"
+    assert log_path.read_text().strip() == "operation,source,target"
+    assert f"rename log: {log_path}" in captured.out
