@@ -155,6 +155,28 @@ def test_rename_failure_exits_one(media, tmp_path, capsys, monkeypatch):
     assert contents(media) == {"IMG_1.JPG": "IMG_1.JPG"}
 
 
+def test_log_failure_after_rename_exits_one_and_keeps_file(media, tmp_path, capsys, monkeypatch):
+    write(media, "IMG_1.JPG")
+    real_write = cli.RenameLog._write
+    calls = []
+
+    def fail_after_header(self, row):
+        calls.append(row)
+        if len(calls) > 1:
+            raise OSError("disk full")
+        real_write(self, row)
+
+    monkeypatch.setattr(cli.RenameLog, "_write", fail_after_header)
+    code, _ = run(media, tmp_path, {"IMG_1.JPG": photo()})
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert contents(media) == {"2024-05-03_143025_00.jpg": "IMG_1.JPG"}
+    assert f"[in-place] {media / 'IMG_1.JPG'} -> {media / '2024-05-03_143025_00.jpg'}" in captured.out
+    assert "renamed, but not logged" in captured.err
+    assert "Summary: 1 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 1 errors" in captured.out
+
+
 def test_missing_exiftool_exits_one_with_hint(media, tmp_path, capsys, monkeypatch):
     def missing():
         raise ExiftoolNotFoundError()

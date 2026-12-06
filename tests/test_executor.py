@@ -92,6 +92,32 @@ def test_simple_rename_is_logged(media, log):
     assert log_rows(log)[1:] == [["rename", str(media / "IMG_1.HEIC"), str(media / "new.heic")]]
 
 
+def test_log_failure_after_rename_keeps_file_and_reports_error(media, log, monkeypatch):
+    write(media, **{"IMG_1.HEIC": "one", "IMG_2.HEIC": "two"})
+    real_write = RenameLog._write
+    calls = []
+
+    def fail_first_append(self, row):
+        calls.append(row)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        real_write(self, row)
+
+    monkeypatch.setattr(RenameLog, "_write", fail_first_append)
+    first = op(media, "IMG_1.HEIC", "a.heic")
+    second = op(media, "IMG_2.HEIC", "b.heic")
+
+    result = execute_renames([first, second], log)
+
+    assert contents(media) == {"a.heic": "one", "b.heic": "two"}
+    assert result.renamed == (first, second)
+    assert len(result.errors) == 1
+    error = result.errors[0]
+    assert (error.source, error.target) == (first.source, first.target)
+    assert "renamed, but not logged" in error.message and "disk full" in error.message
+    assert log_rows(log)[1:] == [["rename", str(second.source), str(second.target)]]
+
+
 def test_unchanged_operations_are_ignored(media, log):
     write(media, **{"same.jpg": "x"})
 
