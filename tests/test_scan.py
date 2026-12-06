@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import pytest
 
@@ -105,6 +106,23 @@ def test_recursive_scan_skips_library_packages(tmp_path):
     assert tree.libraries == (tmp_path / "Old.APLIBRARY", tmp_path / "Photos Library.photoslibrary")
     media = [m for scan in tree.scans for m in scan.media]
     assert all(m.suffix != ".heic" and m.name != "o.jpg" for m in media)
+
+
+def test_recursive_scan_lists_each_directory_once(tmp_path, monkeypatch):
+    make_tree(tmp_path)
+    calls = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path):
+        calls.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr("exif_renamer.scan.os.scandir", counting_scandir)
+
+    tree = scan_tree(tmp_path, recursive=True)
+
+    assert sorted(calls) == sorted(scan.directory for scan in tree.scans)
+    assert len(calls) == len(set(calls)) == 4
 
 
 def test_non_recursive_scan_covers_only_the_root(tmp_path):

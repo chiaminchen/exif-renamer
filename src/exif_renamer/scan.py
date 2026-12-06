@@ -61,24 +61,22 @@ def library_containing(path: Path) -> Path | None:
     return None
 
 
-def scan_directory(directory: Path) -> DirectoryScan:
-    """Split the top-level entries.
-
-    Symlinks and hidden files (including AppleDouble ``._*``) are ignored and
-    never media or sidecars, but every name stays in existing_names so no
-    target can take it.
-    """
+def _scan_entries(directory: Path) -> tuple[DirectoryScan, list[Path], list[Path]]:
+    """List a directory once: its scan, subdirectories to descend into, and libraries."""
     media: list[Path] = []
     sidecars: list[Path] = []
     names: list[str] = []
+    descend: list[Path] = []
+    libraries: list[Path] = []
     ignored = 0
     with os.scandir(directory) as entries:
         for entry in entries:
             names.append(entry.name)
-            if entry.is_dir(follow_symlinks=False):
-                continue
             path = directory / entry.name
-            if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+            if entry.is_dir(follow_symlinks=False):
+                if not entry.name.startswith("."):
+                    (libraries if is_library(entry.name) else descend).append(path)
+            elif entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
                 ignored += 1
             elif media_kind(path) is not None:
                 media.append(path)
@@ -86,27 +84,27 @@ def scan_directory(directory: Path) -> DirectoryScan:
                 sidecars.append(path)
             else:
                 ignored += 1
-    return DirectoryScan(directory, tuple(sorted(media)), tuple(sorted(sidecars)), tuple(sorted(names)), ignored)
+    scan = DirectoryScan(directory, tuple(sorted(media)), tuple(sorted(sidecars)), tuple(sorted(names)), ignored)
+    return scan, descend, libraries
 
 
-def _subdirectories(directory: Path) -> tuple[list[Path], list[Path]]:
-    """Real, non-hidden subdirectories to descend into, and library packages to skip."""
-    descend: list[Path] = []
-    libraries: list[Path] = []
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
-                continue
-            (libraries if is_library(entry.name) else descend).append(directory / entry.name)
-    return descend, libraries
+def scan_directory(directory: Path) -> DirectoryScan:
+    """Split the top-level entries.
+
+    Symlinks and hidden files (including AppleDouble ``._*``) are ignored and
+    never media or sidecars, but every name stays in existing_names so no
+    target can take it.
+    """
+    return _scan_entries(directory)[0]
 
 
 def scan_tree(root: Path, *, recursive: bool) -> TreeScan:
     """Scan root, and with recursive every real subdirectory below it.
 
-    Symlinked, hidden, and library-package directories are never entered. A
-    directory that cannot be listed becomes a ScanError and its subtree is
-    skipped; the rest of the tree is still scanned.
+    Each directory is listed exactly once. Symlinked, hidden, and
+    library-package directories are never entered. A directory that cannot be
+    listed becomes a ScanError and its subtree is skipped; the rest of the
+    tree is still scanned.
     """
     scans: list[DirectoryScan] = []
     errors: list[ScanError] = []
@@ -115,13 +113,14 @@ def scan_tree(root: Path, *, recursive: bool) -> TreeScan:
     while stack:
         directory = stack.pop()
         try:
-            scans.append(scan_directory(directory))
-            if recursive:
-                descend, found = _subdirectories(directory)
-                libraries.extend(found)
-                stack.extend(descend)
+            scan, descend, found = _scan_entries(directory)
         except OSError as exc:
             errors.append(ScanError(directory, exc.strerror or str(exc)))
+            continue
+        scans.append(scan)
+        if recursive:
+            libraries.extend(found)
+            stack.extend(descend)
     return TreeScan(
         tuple(sorted(scans, key=lambda scan: scan.directory)),
         tuple(sorted(errors, key=lambda error: error.path)),
