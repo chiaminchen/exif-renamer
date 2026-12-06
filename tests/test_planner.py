@@ -1,0 +1,238 @@
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from exif_renamer.capture import CaptureInfo
+from exif_renamer.media import media_kind
+from exif_renamer.planner import SkippedFile, plan_directory
+
+D = Path("/photos/trip")
+T = datetime(2026, 5, 3, 14, 30, 25)
+
+
+def cap(name, time=T, *, cid=None, subsec=None, status="resolved", error=None, directory=D):
+    path = directory / name
+    return CaptureInfo(
+        path=path,
+        kind=media_kind(path),
+        status=status,
+        capture_time=time if status == "resolved" else None,
+        time_source="metadata" if status == "resolved" else None,
+        subsec=subsec,
+        content_identifier=cid,
+        error=error,
+    )
+
+
+def plan(*captures, extra_names=()):
+    names = [c.path.name for c in captures] + list(extra_names)
+    return plan_directory(captures, existing_names=names)
+
+
+def targets(result):
+    return {op.source.name: op.target.name for op in result.operations}
+
+
+# --- grouping ---
+
+
+def test_raw_and_jpg_share_a_slot():
+    result = plan(cap("DSC0100.ARW"), cap("DSC0100.JPG"))
+    assert targets(result) == {
+        "DSC0100.ARW": "2026-05-03_143025_00.arw",
+        "DSC0100.JPG": "2026-05-03_143025_00.jpg",
+    }
+
+
+def test_live_photo_pairs_by_identifier_even_ten_seconds_apart():
+    result = plan(
+        cap("IMG_0001.HEIC", cid="A"),
+        cap("IMG_0001.MOV", T - timedelta(seconds=10), cid="A"),
+    )
+    assert targets(result) == {
+        "IMG_0001.HEIC": "2026-05-03_143025_00.heic",
+        "IMG_0001.MOV": "2026-05-03_143025_00.mov",
+    }
+
+
+def test_live_photo_pairs_within_three_seconds_without_identifiers():
+    result = plan(cap("IMG_0002.JPG"), cap("IMG_0002.MOV", T - timedelta(seconds=3)))
+    assert targets(result)["IMG_0002.MOV"] == "2026-05-03_143025_00.mov"
+    mov = next(op for op in result.operations if op.source.name == "IMG_0002.MOV")
+    assert mov.capture_time == T
+
+
+def test_live_photo_pairs_within_window_when_only_one_side_has_identifier():
+    result = plan(cap("IMG_0003.HEIC", cid="A"), cap("IMG_0003.MOV", T - timedelta(seconds=2)))
+    assert targets(result)["IMG_0003.MOV"] == "2026-05-03_143025_00.mov"
+
+
+def test_conflicting_identifiers_do_not_pair():
+    result = plan(cap("IMG_0004.HEIC", cid="A"), cap("IMG_0004.MOV", T - timedelta(seconds=1), cid="B"))
+    assert targets(result)["IMG_0004.MOV"] == "2026-05-03_143024_00.mov"
+
+
+def test_four_second_gap_does_not_pair():
+    result = plan(cap("IMG_0005.HEIC"), cap("IMG_0005.MOV", T - timedelta(seconds=4)))
+    assert targets(result)["IMG_0005.MOV"] == "2026-05-03_143021_00.mov"
+
+
+def test_non_still_does_not_attract_a_mov():
+    result = plan(cap("DSC0006.ARW"), cap("DSC0006.MOV", T - timedelta(seconds=1)))
+    assert targets(result)["DSC0006.MOV"] == "2026-05-03_143024_00.mov"
+
+
+def test_missing_metadata_mov_joins_by_identifier():
+    result = plan(cap("IMG_0007.HEIC", cid="A"), cap("IMG_0007.MOV", status="missing_metadata", cid="A"))
+    assert targets(result)["IMG_0007.MOV"] == "2026-05-03_143025_00.mov"
+    assert result.skipped == ()
+
+
+def test_missing_metadata_mov_without_identifier_is_skipped():
+    result = plan(cap("IMG_0008.HEIC"), cap("IMG_0008.MOV", status="missing_metadata"))
+    assert "IMG_0008.MOV" not in targets(result)
+    assert result.skipped == (SkippedFile(D / "IMG_0008.MOV", "missing_metadata"),)
+
+
+def test_same_stem_extension_collision_splits():
+    # "img_0009.jpeg" sorts before "img_0009.jpg", so the .jpeg keeps the group.
+    result = plan(cap("IMG_0009.JPG"), cap("IMG_0009.jpeg"))
+    assert targets(result) == {
+        "IMG_0009.jpeg": "2026-05-03_143025_00.jpg",
+        "IMG_0009.JPG": "2026-05-03_143025_01.jpg",
+    }
+
+
+def test_same_stem_different_seconds_stay_separate():
+    result = plan(cap("IMG_0010.JPG"), cap("IMG_0010.ARW", T + timedelta(seconds=5)))
+    assert targets(result) == {
+        "IMG_0010.JPG": "2026-05-03_143025_00.jpg",
+        "IMG_0010.ARW": "2026-05-03_143030_00.arw",
+    }
+
+
+def test_stem_match_is_case_insensitive():
+    result = plan(cap("img_0011.arw"), cap("IMG_0011.JPG"))
+    assert {op.seq for op in result.operations} == {0}
+
+
+# --- sequencing ---
+
+
+def test_distinct_captures_ordered_by_subsec_then_filename():
+    result = plan(
+        cap("C.jpg", subsec="5"),
+        cap("A.jpg", subsec="5"),
+        cap("B.jpg", subsec="012"),
+    )
+    assert targets(result) == {
+        "B.jpg": "2026-05-03_143025_00.jpg",
+        "A.jpg": "2026-05-03_143025_01.jpg",
+        "C.jpg": "2026-05-03_143025_02.jpg",
+    }
+
+
+def test_missing_subsec_sorts_as_zero():
+    result = plan(cap("A.jpg", subsec="1"), cap("Z.jpg"))
+    assert targets(result)["Z.jpg"] == "2026-05-03_143025_00.jpg"
+
+
+def test_claimed_slot_is_reserved_and_gaps_fill_first():
+    result = plan(cap("2026-05-03_143025_01.jpg"), cap("new1.jpg"), cap("new2.jpg"))
+    assert targets(result) == {
+        "2026-05-03_143025_01.jpg": "2026-05-03_143025_01.jpg",
+        "new1.jpg": "2026-05-03_143025_00.jpg",
+        "new2.jpg": "2026-05-03_143025_02.jpg",
+    }
+    assert {op.source.name: op.operation for op in result.operations}["2026-05-03_143025_01.jpg"] == "unchanged"
+
+
+def test_case_only_extension_rename_keeps_slot():
+    result = plan(cap("2026-05-03_143025_03.JPG"), cap("new.jpg"))
+    op = next(op for op in result.operations if op.source.name == "2026-05-03_143025_03.JPG")
+    assert (op.operation, op.target.name) == ("rename", "2026-05-03_143025_03.jpg")
+    assert targets(result)["new.jpg"] == "2026-05-03_143025_00.jpg"
+
+
+def test_stale_formatted_name_is_renamed():
+    result = plan(cap("2026-05-03_063025_00.mp4"))
+    assert targets(result) == {"2026-05-03_063025_00.mp4": "2026-05-03_143025_00.mp4"}
+
+
+def test_exact_member_keeps_slot_in_extension_collision():
+    result = plan(cap("2026-05-03_143025_00.jpg"), cap("2026-05-03_143025_00.jpeg"))
+    assert targets(result) == {
+        "2026-05-03_143025_00.jpg": "2026-05-03_143025_00.jpg",
+        "2026-05-03_143025_00.jpeg": "2026-05-03_143025_01.jpg",
+    }
+
+
+def test_occupied_name_outside_the_plan_is_skipped_over():
+    stripped = cap("2026-05-03_143025_00.JPG", status="missing_metadata")
+    result = plan(cap("IMG_0012.HEIC"), cap("IMG_0012.JPG"), stripped)
+    assert targets(result) == {
+        "IMG_0012.HEIC": "2026-05-03_143025_01.heic",
+        "IMG_0012.JPG": "2026-05-03_143025_01.jpg",
+    }
+    assert result.skipped == (SkippedFile(stripped.path, "missing_metadata"),)
+
+
+def test_unsupported_file_names_count_as_occupied():
+    result = plan(cap("a.jpg"), extra_names=["2026-05-03_143025_00.JPG"])
+    assert targets(result)["a.jpg"] == "2026-05-03_143025_01.jpg"
+
+
+def test_skipped_inputs_keep_reason_and_order():
+    broken = cap("broken.heic", status="error", error="File format error")
+    stripped = cap("line.jpg", status="missing_metadata")
+    result = plan(broken, cap("ok.jpg"), stripped)
+    assert result.skipped == (
+        SkippedFile(broken.path, "error", "File format error"),
+        SkippedFile(stripped.path, "missing_metadata"),
+    )
+
+
+def test_mixed_directories_are_rejected():
+    with pytest.raises(ValueError, match="several directories"):
+        plan_directory([cap("a.jpg"), cap("b.jpg", directory=Path("/other"))], existing_names=[])
+
+
+def test_empty_input_gives_empty_plan():
+    result = plan_directory([], existing_names=["x.txt"])
+    assert (result.operations, result.skipped) == ((), ())
+
+
+def test_operations_sorted_by_target_name():
+    result = plan(cap("b.jpg", T + timedelta(seconds=1)), cap("a.jpg"))
+    assert [op.target.name for op in result.operations] == sorted(op.target.name for op in result.operations)
+
+
+def test_hundredth_slot_grows_to_three_digits():
+    captures = [cap(f"f{i:03d}.jpg") for i in range(101)]
+    result = plan(*captures)
+    assert targets(result)["f100.jpg"] == "2026-05-03_143025_100.jpg"
+
+
+# --- idempotency ---
+
+
+def test_replanning_renamed_files_changes_nothing():
+    captures = [
+        cap("IMG_0001.HEIC", cid="A", subsec="5"),
+        cap("IMG_0001.MOV", T - timedelta(seconds=2), cid="A"),
+        cap("DSC0100.ARW", subsec="1"),
+        cap("DSC0100.JPG", subsec="1"),
+        cap("IMG_0009.JPG"),
+        cap("IMG_0009.jpeg"),
+        cap("2026-05-03_143025_03.JPG"),
+        cap("other.mp4", T + timedelta(seconds=1)),
+    ]
+    first = plan(*captures, extra_names=["notes.txt"])
+    renamed = {op.source: op.target for op in first.operations}
+    second = plan(*[replace(c, path=renamed[c.path]) for c in captures], extra_names=["notes.txt"])
+
+    assert {op.operation for op in second.operations} == {"unchanged"}
+    assert sorted(op.target for op in second.operations) == sorted(renamed.values())
+    assert len(set(renamed.values())) == len(renamed)
