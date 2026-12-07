@@ -515,7 +515,10 @@ def test_sources_move_into_new_destination_with_one_slot_space(sources, tmp_path
     assert contents(a) == {"notes.txt": "notes.txt"}
     assert b.is_dir() and contents(b) == {}
     assert f"[move] {a / 'IMG_1.JPG'} -> {dest / '2024-05-03_143025_00.jpg'}" in out
-    assert "Summary: 2 moved, 0 renamed, 0 unchanged, 0 skipped (missing metadata), 1 ignored, 0 errors" in out
+    assert (
+        "Summary: 2 moved, 0 renamed, 0 unchanged, 0 skipped (missing metadata), 0 skipped (duplicate), "
+        "1 ignored, 0 errors" in out
+    )
     assert log_rows(tmp_path) == [
         ["move", str(a / "IMG_1.JPG"), str(dest / "2024-05-03_143025_00.jpg")],
         ["move", str(b / "IMG_2.JPG"), str(dest / "2024-05-03_143025_01.jpg")],
@@ -554,14 +557,15 @@ def test_existing_destination_files_are_untouched_and_their_names_skipped(source
     a, b = sources
     dest = tmp_path / "all"
     dest.mkdir()
-    write(dest, "2024-05-03_143025_00.jpg", "IMG_1.JPG")
+    write(dest, "2024-05-03_143025_00.jpg")
+    (dest / "IMG_1.JPG").write_text("an older IMG_1.JPG")
 
     code = consolidate([a, b], tmp_path, dest)
 
     assert code == 0
     assert contents(dest) == {
         "2024-05-03_143025_00.jpg": "2024-05-03_143025_00.jpg",
-        "IMG_1.JPG": "IMG_1.JPG",
+        "IMG_1.JPG": "an older IMG_1.JPG",
         "2024-05-03_143025_01.jpg": "IMG_1.JPG",
         "2024-05-03_143025_02.jpg": "IMG_2.JPG",
     }
@@ -692,3 +696,92 @@ def test_destination_spelled_by_firmlink_keeps_exact_name(tmp_path, capsys, firm
     assert code == 0
     assert contents(a) == {"2024-05-03_143025_00.jpg": "2024-05-03_143025_00.jpg", "2024-05-03_143025_01.jpg": "IMG_1.JPG"}
     assert "Summary: 1 moved, 0 renamed, 1 unchanged" in out
+
+
+# --- consolidation duplicates ---
+
+
+def test_copy_skips_source_identical_to_a_destination_file(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+    dest.mkdir()
+    (dest / "kept.jpg").write_text("IMG_1.JPG")
+
+    code = consolidate([a, b], tmp_path, dest, copy=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(a) == {"IMG_1.JPG": "IMG_1.JPG", "notes.txt": "notes.txt"}
+    assert contents(dest) == {"kept.jpg": "IMG_1.JPG", "2024-05-03_143025_00.jpg": "IMG_2.JPG"}
+    assert f"skipped (duplicate): {a / 'IMG_1.JPG'} (same as {dest / 'kept.jpg'})" in out
+    assert (
+        "Summary: 1 copied, 0 renamed, 0 unchanged, 0 skipped (missing metadata), 1 skipped (duplicate), "
+        "1 ignored, 0 errors" in out
+    )
+    assert log_rows(tmp_path) == [["copy", str(b / "IMG_2.JPG"), str(dest / "2024-05-03_143025_00.jpg")]]
+
+
+def test_move_keeps_the_earlier_of_two_identical_sources(sources, tmp_path, capsys):
+    a, b = sources
+    (b / "IMG_3.JPG").write_text("IMG_2.JPG")  # same bytes as IMG_2.JPG, one second later
+    dest = tmp_path / "all"
+
+    code = consolidate([a, b], tmp_path, dest)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(b) == {"IMG_3.JPG": "IMG_2.JPG"}
+    assert contents(dest) == {"2024-05-03_143025_00.jpg": "IMG_1.JPG", "2024-05-03_143025_01.jpg": "IMG_2.JPG"}
+    assert f"skipped (duplicate): {b / 'IMG_3.JPG'} (same as {b / 'IMG_2.JPG'})" in out
+    assert "0 skipped (missing metadata), 1 skipped (duplicate)" in out
+    assert len(log_rows(tmp_path)) == 2
+
+
+def test_dry_run_reports_duplicates_without_touching_files(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+    dest.mkdir()
+    (dest / "kept.jpg").write_text("IMG_2.JPG")
+
+    code = consolidate([a, b], tmp_path, dest, dry_run=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(b) == {"IMG_2.JPG": "IMG_2.JPG"}
+    assert contents(dest) == {"kept.jpg": "IMG_2.JPG"}
+    assert not (tmp_path / "logs").exists()
+    assert f"skipped (duplicate): {b / 'IMG_2.JPG'} (same as {dest / 'kept.jpg'})" in out
+    assert "Summary: 1 would move, 0 would rename, 0 unchanged, 0 skipped (missing metadata), 1 skipped (duplicate)" in out
+
+
+def test_in_place_never_skips_identical_files(media, tmp_path, capsys):
+    (media / "IMG_1.JPG").write_text("same")
+    (media / "IMG_2.JPG").write_text("same")
+
+    code, _ = run(media, tmp_path, {"IMG_1.JPG": photo(), "IMG_2.JPG": photo()})
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert sorted(contents(media)) == ["2024-05-03_143025_00.jpg", "2024-05-03_143025_01.jpg"]
+    assert "duplicate" not in out
+    assert "Summary: 2 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 0 errors" in out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads unreadable files")
+def test_unreadable_destination_file_is_an_error_but_the_run_continues(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+    dest.mkdir()
+    locked = dest / "kept.jpg"
+    locked.write_text("IMG_1.JPG")
+    locked.chmod(0)
+    try:
+        code = consolidate([a, b], tmp_path, dest, copy=True)
+    finally:
+        locked.chmod(0o644)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert f"error: {locked}: Permission denied" in captured.err
+    assert sorted(contents(dest)) == ["2024-05-03_143025_00.jpg", "2024-05-03_143025_01.jpg", "kept.jpg"]
+    assert "0 skipped (duplicate), 1 ignored, 1 errors" in captured.out

@@ -28,6 +28,7 @@ from exif_renamer.planner import (
     plan_directory,
 )
 from exif_renamer.scan import (
+    DirectoryScan,
     SourceTree,
     TreeScan,
     identity,
@@ -75,16 +76,21 @@ def _default_reader() -> Reader:
     return lambda paths: read_metadata(paths, executable=executable)
 
 
-def _print_skipped(plan: DirectoryPlan, out: TextIO, err: TextIO) -> int:
-    """Print skipped files; return how many were read errors."""
-    errors = 0
+def _print_skipped(plan: DirectoryPlan, out: TextIO, err: TextIO) -> dict[str, int]:
+    """Print skipped and unreadable files; return counts by skip reason."""
+    counts = {"missing_metadata": 0, "error": 0, "duplicate": 0}
     for skipped in plan.skipped:
+        counts[skipped.reason] += 1
         if skipped.reason == "error":
-            errors += 1
             print(f"error: {skipped.path}: {skipped.detail}", file=err)
+        elif skipped.reason == "duplicate":
+            print(f"skipped (duplicate): {skipped.path} (same as {skipped.detail})", file=out)
         else:
             print(f"skipped (missing metadata): {skipped.path}", file=out)
-    return errors
+    for path, message in plan.unreadable:
+        counts["error"] += 1
+        print(f"error: {path}: {message}", file=err)
+    return counts
 
 
 @dataclass(frozen=True)
@@ -149,7 +155,7 @@ def _plan_consolidation(
     sources: Sequence[SourceTree],
     captures: list[CaptureInfo],
     destination: Path,
-    existing_names: Sequence[str],
+    existing: DirectoryScan | None,
     transfer: Literal["move", "copy"],
 ) -> DirectoryPlan:
     by_directory = _by_directory(captures)
@@ -157,7 +163,11 @@ def _plan_consolidation(
         (by_directory[scan.directory], source.root) for source in sources for scan in source.tree.scans
     ]
     return plan_consolidation(
-        directories, destination=destination, existing_names=existing_names, transfer=transfer
+        directories,
+        destination=destination,
+        existing_names=existing.existing_names if existing is not None else (),
+        destination_files=existing.media if existing is not None else (),
+        transfer=transfer,
     )
 
 
@@ -221,7 +231,7 @@ def run(
         plan = _plan_sources(sources, captures)
     else:
         try:
-            existing = scan_directory(destination).existing_names if dest_identity is not None else ()
+            existing = scan_directory(destination) if dest_identity is not None else None
         except OSError as exc:
             print(f"error: {destination}: {exc.strerror or exc}", file=err)
             return 1
@@ -271,7 +281,7 @@ def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
         )
     for scan_error in outcome.tree.errors:
         print(f"error: {scan_error.path}: {scan_error.message}", file=err)
-    read_errors = _print_skipped(outcome.plan, out, err)
+    skips = _print_skipped(outcome.plan, out, err)
     for library in outcome.tree.libraries:
         print(f"skipped (library): {library}", file=out)
     sidecars = [sidecar for scan in outcome.tree.scans for sidecar in scan.sidecars]
@@ -279,8 +289,7 @@ def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
         print(f"sidecar not renamed: {warning.sidecar} (media: {warning.media})", file=out)
 
     unchanged = sum(op.operation == "unchanged" for op in outcome.plan.operations)
-    missing = len(outcome.plan.skipped) - read_errors
-    errors = read_errors + len(outcome.failures) + len(outcome.tree.errors)
+    errors = skips["error"] + len(outcome.failures) + len(outcome.tree.errors)
     ignored = sum(scan.ignored for scan in outcome.tree.scans)
     kinds = ["rename"] if outcome.transfer is None else [outcome.transfer, "rename"]
     counts = ", ".join(
@@ -288,9 +297,10 @@ def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
         + (f"would {kind}" if outcome.dry_run else PAST[kind])
         for kind in kinds
     )
+    duplicates = "" if outcome.transfer is None else f"{skips['duplicate']} skipped (duplicate), "
     print(
         f"Summary: {counts}, {unchanged} unchanged, "
-        f"{missing} skipped (missing metadata), {ignored} ignored, {errors} errors",
+        f"{skips['missing_metadata']} skipped (missing metadata), {duplicates}{ignored} ignored, {errors} errors",
         file=out,
     )
     if outcome.log_path is not None:

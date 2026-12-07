@@ -6,6 +6,7 @@ import pytest
 
 from exif_renamer.capture import CaptureInfo
 from exif_renamer.media import media_kind
+from exif_renamer.duplicates import DuplicateResult
 from exif_renamer.planner import SkippedFile, plan_consolidation, plan_directory
 
 D = Path("/photos/trip")
@@ -245,9 +246,15 @@ A = Path("/photos/a")
 B = Path("/photos/b")
 
 
+def no_duplicates(destination_files, candidates):
+    return DuplicateResult({}, {})
+
+
 def consolidate(*directories, existing=(), transfer="move"):
     entries = [(captures, root) for captures, root in directories]
-    return plan_consolidation(entries, destination=DEST, existing_names=existing, transfer=transfer)
+    return plan_consolidation(
+        entries, destination=DEST, existing_names=existing, transfer=transfer, duplicate_finder=no_duplicates
+    )
 
 
 def moves(result):
@@ -365,3 +372,199 @@ def test_destination_file_keeps_its_exact_name_over_an_incoming_one():
         ("all", exact): ("unchanged", DEST / exact),
         ("a", exact): ("move", DEST / "2026-05-03_143025_01.jpg"),
     }
+
+
+# --- consolidation duplicates (real files) ---
+
+
+@pytest.fixture
+def fs(tmp_path):
+    return tmp_path
+
+
+def make(directory, name, data=None, time=T, **kwargs):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_bytes(data if data is not None else str(directory / name).encode())
+    return cap(name, time, directory=directory, **kwargs)
+
+
+def dedupe(dest, *directories, dest_files=(), finder=None, transfer="copy"):
+    existing = sorted(p.name for p in dest.iterdir()) if dest.exists() else []
+    kwargs = {} if finder is None else {"duplicate_finder": finder}
+    entries = [(captures, root) for captures, root in directories]
+    return plan_consolidation(
+        entries, destination=dest, existing_names=existing, transfer=transfer, destination_files=dest_files, **kwargs
+    )
+
+
+def put(directory, name, data):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_bytes(data)
+    return directory / name
+
+
+def named(result):
+    return {op.source.relative_to(op.source.parents[1]).as_posix(): op.target.name for op in result.operations}
+
+
+def test_duplicate_takes_no_slot(fs):
+    dest, a = fs / "all", fs / "a"
+    old = put(dest, "old.jpg", b"X")
+    result = dedupe(dest, ([make(a, "IMG_1.JPG", b"X"), make(a, "IMG_2.JPG")], a), dest_files=[old])
+
+    assert named(result) == {"a/IMG_2.JPG": "2026-05-03_143025_00.jpg"}
+    assert result.skipped == (SkippedFile(a / "IMG_1.JPG", "duplicate", str(old)),)
+
+
+def test_raw_sibling_of_duplicate_takes_the_kept_copys_slot(fs):
+    dest, a = fs / "all", fs / "a"
+    kept = put(dest, "2026-05-03_143025_03.jpg", b"X")
+    result = dedupe(
+        dest,
+        ([make(a, "DSC1.CR2"), make(a, "DSC1.JPG", b"X"), make(a, "AAA.JPG")], a),
+        dest_files=[kept],
+    )
+
+    assert named(result) == {"a/DSC1.CR2": "2026-05-03_143025_03.cr2", "a/AAA.JPG": "2026-05-03_143025_00.jpg"}
+    assert result.skipped == (SkippedFile(a / "DSC1.JPG", "duplicate", str(kept)),)
+
+
+def test_raw_sibling_falls_back_when_its_name_at_the_kept_slot_exists(fs):
+    dest, a = fs / "all", fs / "a"
+    kept = put(dest, "2026-05-03_143025_03.jpg", b"X")
+    put(dest, "2026-05-03_143025_03.cr2", b"other raw")
+    result = dedupe(dest, ([make(a, "DSC1.CR2"), make(a, "DSC1.JPG", b"X")], a), dest_files=[kept])
+
+    assert named(result) == {"a/DSC1.CR2": "2026-05-03_143025_00.cr2"}
+
+
+def test_keeper_in_another_second_gives_no_reuse(fs):
+    dest, a = fs / "all", fs / "a"
+    kept = put(dest, "2026-05-03_143020_03.jpg", b"X")
+    result = dedupe(dest, ([make(a, "DSC1.CR2"), make(a, "DSC1.JPG", b"X")], a), dest_files=[kept])
+
+    assert named(result) == {"a/DSC1.CR2": "2026-05-03_143025_00.cr2"}
+
+
+def test_live_photo_video_keeps_the_duplicate_stills_time_and_slot(fs):
+    dest, a = fs / "all", fs / "a"
+    kept = put(dest, "2026-05-03_143025_02.heic", b"X")
+    result = dedupe(
+        dest,
+        ([make(a, "IMG_7.HEIC", b"X", cid="A"), make(a, "IMG_7.MOV", time=T - timedelta(seconds=10), cid="A")], a),
+        dest_files=[kept],
+    )
+
+    assert named(result) == {"a/IMG_7.MOV": "2026-05-03_143025_02.mov"}
+    assert result.operations[0].capture_time == T
+
+
+def test_keeper_among_sources_shares_its_seq_with_the_other_batchs_sibling(fs):
+    dest, a, b = fs / "all", fs / "a", fs / "b"
+    result = dedupe(
+        dest,
+        ([make(a, "AAA.JPG"), make(a, "DSC1.JPG", b"X")], a),
+        ([make(b, "DSC1.ARW"), make(b, "DSC1.JPG", b"X")], b),
+    )
+
+    assert named(result) == {
+        "a/AAA.JPG": "2026-05-03_143025_00.jpg",
+        "a/DSC1.JPG": "2026-05-03_143025_01.jpg",
+        "b/DSC1.ARW": "2026-05-03_143025_01.arw",
+    }
+    assert result.skipped == (SkippedFile(b / "DSC1.JPG", "duplicate", str(a / "DSC1.JPG")),)
+
+
+def test_destination_source_keeper_gives_its_planned_seq_not_its_old_name(fs):
+    dest, a, b = fs / "all", fs / "a", fs / "b"
+    stale = make(dest, "2026-05-03_143024_07.jpg", b"X")
+    result = dedupe(
+        dest,
+        ([stale], dest),
+        ([make(a, "0001.JPG")], a),
+        ([make(b, "DSC1.ARW"), make(b, "DSC1.JPG", b"X")], b),
+        dest_files=[stale.path],
+    )
+
+    assert named(result) == {
+        "a/0001.JPG": "2026-05-03_143025_00.jpg",
+        "all/2026-05-03_143024_07.jpg": "2026-05-03_143025_01.jpg",
+        "b/DSC1.ARW": "2026-05-03_143025_01.arw",
+    }
+
+
+def test_destination_source_top_level_files_are_never_skipped(fs):
+    dest, a = fs / "all", fs / "a"
+    first = make(dest, "IMG_8.JPG", b"X")
+    second = make(dest, "IMG_9.JPG", b"X")
+    result = dedupe(
+        dest,
+        ([first, second], dest),
+        ([make(a, "IMG_1.JPG", b"X", time=T - timedelta(days=1))], a),
+        dest_files=[first.path, second.path],
+    )
+
+    assert {op.source for op in result.operations} == {first.path, second.path}
+    assert result.skipped == (SkippedFile(a / "IMG_1.JPG", "duplicate", str(first.path)),)
+
+
+def test_destination_subdirectory_file_identical_to_top_level_is_skipped(fs):
+    dest = fs / "all"
+    top = make(dest, "2026-05-03_143025_00.jpg", b"X")
+    nested = make(dest / "sub", "IMG_1.JPG", b"X")
+    result = dedupe(dest, ([top], dest), ([nested], dest), dest_files=[top.path])
+
+    assert [(op.operation, op.source) for op in result.operations] == [("unchanged", top.path)]
+    assert result.skipped == (SkippedFile(nested.path, "duplicate", str(top.path)),)
+
+
+def test_unreadable_pair_member_leaves_its_sibling_at_the_next_free_slot(fs):
+    dest, a = fs / "all", fs / "a"
+    other = put(dest, "2026-05-03_143025_00.jpg", b"Y")
+    raw = make(a, "DSC1.ARW")
+    jpg = cap("DSC1.JPG", directory=a)  # never written: stat fails
+    result = dedupe(dest, ([raw, jpg], a), dest_files=[other])
+
+    assert named(result) == {"a/DSC1.ARW": "2026-05-03_143025_00.arw"}
+    assert result.skipped == (SkippedFile(jpg.path, "error", "No such file or directory"),)
+
+
+def test_skips_keep_their_own_reasons(fs):
+    dest, a = fs / "all", fs / "a"
+    kept = put(dest, "x.jpg", b"X")
+    missing = make(a, "IMG_1.JPG", status="missing_metadata")
+    broken = make(a, "IMG_2.JPG", status="error", error="boom")
+    dup = make(a, "IMG_3.JPG", b"X")
+    result = dedupe(dest, ([missing, broken, dup], a), dest_files=[kept])
+
+    assert result.operations == ()
+    assert result.skipped == (
+        SkippedFile(missing.path, "missing_metadata"),
+        SkippedFile(broken.path, "error", "boom"),
+        SkippedFile(dup.path, "duplicate", str(kept)),
+    )
+
+
+def test_unreadable_destination_file_is_reported_and_stays_planned(fs):
+    from exif_renamer.duplicates import find_duplicates, sha256
+
+    dest, a = fs / "all", fs / "a"
+    mine = make(dest, "IMG_9.JPG", b"X")
+    incoming = make(a, "IMG_1.JPG", b"X")
+
+    def hasher(path):
+        if path == mine.path:
+            raise PermissionError(13, "Permission denied")
+        return sha256(path)
+
+    result = dedupe(
+        dest,
+        ([mine], dest),
+        ([incoming], a),
+        dest_files=[mine.path],
+        finder=lambda d, c: find_duplicates(d, c, hasher=hasher),
+    )
+
+    assert {op.source for op in result.operations} == {mine.path, incoming.path}
+    assert result.skipped == ()
+    assert result.unreadable == ((mine.path, "Permission denied"),)
