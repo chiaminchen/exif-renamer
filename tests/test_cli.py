@@ -1,10 +1,11 @@
 import csv
+import errno
 import os
 from datetime import datetime
 
 import pytest
 
-from exif_renamer import cli
+from exif_renamer import cli, executor
 from exif_renamer.exiftool import INSTALL_HINT, ExiftoolNotFoundError
 
 NOW = datetime(2026, 12, 6, 9, 5, 7)
@@ -261,6 +262,8 @@ def test_main_runs_with_parsed_flags(media, monkeypatch):
     assert cli.main([str(media), "--dry-run", "--fallback-mtime"]) == 0
     assert seen == {
         "directories": [media],
+        "output": None,
+        "copy": False,
         "recursive": False,
         "dry_run": True,
         "assume_video_local": False,
@@ -471,3 +474,221 @@ def test_descendant_given_shorter_than_its_ancestor_alias_is_renamed_once(tree, 
     assert len(reader.calls[0]) == 2
     assert contents(tree / "sub") == {"2024-05-03_143025_00.jpg": "IMG_2.JPG"}
     assert "Summary: 2 renamed, 0 unchanged, 0 skipped (missing metadata), 0 ignored, 0 errors" in captured.out
+
+
+# --- consolidation ---
+
+T2 = "2024:05:03 14:30:26"
+
+
+@pytest.fixture
+def sources(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    write(a, "IMG_1.JPG", "notes.txt")
+    write(b, "IMG_2.JPG")
+    return a, b
+
+
+RECORDS = {"IMG_1.JPG": photo(), "IMG_2.JPG": photo(), "IMG_3.JPG": photo(T2)}
+
+
+def consolidate(directories, tmp_path, output, **kwargs):
+    return cli.run(directories, output=output, reader=FakeReader(RECORDS), log_dir=tmp_path / "logs", now=NOW, **kwargs)
+
+
+def log_rows(tmp_path):
+    with (tmp_path / "logs" / "20261206-090507.csv").open(newline="", encoding="utf-8") as handle:
+        return list(csv.reader(handle))[1:]
+
+
+def test_sources_move_into_new_destination_with_one_slot_space(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "out" / "all"
+
+    code = consolidate([a, b], tmp_path, dest)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(dest) == {"2024-05-03_143025_00.jpg": "IMG_1.JPG", "2024-05-03_143025_01.jpg": "IMG_2.JPG"}
+    assert contents(a) == {"notes.txt": "notes.txt"}
+    assert b.is_dir() and contents(b) == {}
+    assert f"[move] {a / 'IMG_1.JPG'} -> {dest / '2024-05-03_143025_00.jpg'}" in out
+    assert "Summary: 2 moved, 0 renamed, 0 unchanged, 0 skipped (missing metadata), 1 ignored, 0 errors" in out
+    assert log_rows(tmp_path) == [
+        ["move", str(a / "IMG_1.JPG"), str(dest / "2024-05-03_143025_00.jpg")],
+        ["move", str(b / "IMG_2.JPG"), str(dest / "2024-05-03_143025_01.jpg")],
+    ]
+
+
+def test_copy_leaves_sources_intact(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+
+    code = consolidate([a, b], tmp_path, dest, copy=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(a) == {"IMG_1.JPG": "IMG_1.JPG", "notes.txt": "notes.txt"}
+    assert contents(b) == {"IMG_2.JPG": "IMG_2.JPG"}
+    assert sorted(contents(dest)) == ["2024-05-03_143025_00.jpg", "2024-05-03_143025_01.jpg"]
+    assert "Summary: 2 copied, 0 renamed" in out
+    assert [row[0] for row in log_rows(tmp_path)] == ["copy", "copy"]
+
+
+def test_dry_run_creates_no_destination_and_no_log(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+
+    code = consolidate([a, b], tmp_path, dest, dry_run=True)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert not dest.exists() and not (tmp_path / "logs").exists()
+    assert f"[move, dry-run] {b / 'IMG_2.JPG'} -> {dest / '2024-05-03_143025_01.jpg'}" in out
+    assert "Summary: 2 would move, 0 would rename, 0 unchanged" in out
+
+
+def test_existing_destination_files_are_untouched_and_their_names_skipped(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+    dest.mkdir()
+    write(dest, "2024-05-03_143025_00.jpg", "IMG_1.JPG")
+
+    code = consolidate([a, b], tmp_path, dest)
+
+    assert code == 0
+    assert contents(dest) == {
+        "2024-05-03_143025_00.jpg": "2024-05-03_143025_00.jpg",
+        "IMG_1.JPG": "IMG_1.JPG",
+        "2024-05-03_143025_01.jpg": "IMG_1.JPG",
+        "2024-05-03_143025_02.jpg": "IMG_2.JPG",
+    }
+    assert "1 ignored" in capsys.readouterr().out  # notes.txt in a; destination files are not counted
+
+
+def test_destination_equal_to_a_source_renames_its_top_level_in_place(sources, tmp_path, capsys):
+    a, b = sources
+    write(b, "IMG_3.JPG")
+
+    code = consolidate([a, b], tmp_path, tmp_path / "x" / ".." / "b")
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(b) == {
+        "2024-05-03_143025_00.jpg": "IMG_1.JPG",
+        "2024-05-03_143025_01.jpg": "IMG_2.JPG",
+        "2024-05-03_143026_00.jpg": "IMG_3.JPG",
+    }
+    assert f"[in-place] {b / 'IMG_2.JPG'} -> {b / '2024-05-03_143025_01.jpg'}" in out
+    assert "Summary: 1 moved, 2 renamed, 0 unchanged" in out
+    assert sorted(row[0] for row in log_rows(tmp_path)) == ["move", "rename", "rename"]
+
+
+def test_destination_inside_recursive_source_is_not_scanned(sources, tmp_path, capsys):
+    a, _ = sources
+    dest = a / "all"
+    dest.mkdir()
+    write(dest, "IMG_2.JPG")
+
+    code = consolidate([a], tmp_path, dest, recursive=True)
+
+    assert code == 0
+    assert contents(dest) == {"IMG_2.JPG": "IMG_2.JPG", "2024-05-03_143025_00.jpg": "IMG_1.JPG"}
+    assert "Summary: 1 moved, 0 renamed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (["--copy"], "--copy requires -o/--output"),
+        (["-o", "{file}"], "output is not a directory: {file}"),
+        (["-o", "{lib}/all"], "refusing to rename inside application library: {lib}"),
+    ],
+)
+def test_invalid_output_options_exit_two(sources, tmp_path, capsys, extra, message):
+    a, _ = sources
+    file, lib = a / "notes.txt", tmp_path / "Photos.photoslibrary"
+    lib.mkdir()
+    args = [str(a), *(arg.format(file=file, lib=lib) for arg in extra)]
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(args)
+
+    assert exit_info.value.code == 2
+    assert message.format(file=file, lib=lib) in capsys.readouterr().err
+    assert contents(a) == {"IMG_1.JPG": "IMG_1.JPG", "notes.txt": "notes.txt"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_uncreatable_destination_exits_one_with_nothing_moved(sources, tmp_path, capsys):
+    a, b = sources
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        code = consolidate([a, b], tmp_path, locked / "all")
+    finally:
+        locked.chmod(0o700)
+
+    assert code == 1
+    assert "error: cannot create output directory" in capsys.readouterr().err
+    assert "IMG_1.JPG" in contents(a) and "IMG_2.JPG" in contents(b)
+    assert not (tmp_path / "logs").exists()
+
+
+def test_fatal_transfer_error_exits_one_and_reports_not_attempted(sources, tmp_path, capsys, monkeypatch):
+    a, b = sources
+
+    def full(reader, writer):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(executor, "_write_synced", full)
+
+    code = consolidate([a, b], tmp_path, tmp_path / "all", copy=True)
+
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "No space left on device" in err
+    assert "error: stopped after fatal I/O error; 1 transfers not attempted" in err
+    assert contents(tmp_path / "all") == {}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unlistable_destination_exits_one_with_nothing_moved(sources, tmp_path, capsys):
+    a, b = sources
+    dest = tmp_path / "all"
+    dest.mkdir()
+    dest.chmod(0o300)
+    try:
+        code = consolidate([a, b], tmp_path, dest)
+    finally:
+        dest.chmod(0o700)
+
+    assert code == 1
+    assert f"error: {dest}: Permission denied" in capsys.readouterr().err
+    assert contents(a) == {"IMG_1.JPG": "IMG_1.JPG", "notes.txt": "notes.txt"}
+    assert contents(b) == {"IMG_2.JPG": "IMG_2.JPG"}
+    assert contents(dest) == {}
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.parametrize("given", ["alias_output", "alias_source_first"])
+def test_destination_spelled_by_firmlink_keeps_exact_name(tmp_path, capsys, firmlink_of, given):
+    a, other = tmp_path / "a", tmp_path / "other"
+    a.mkdir()
+    other.mkdir()
+    write(a, "2024-05-03_143025_00.jpg")
+    write(other, "IMG_1.JPG")
+    alias = firmlink_of(a)
+    directories = [alias, a, other] if given == "alias_source_first" else [a, other]
+    output = a if given == "alias_source_first" else alias
+    records = {"2024-05-03_143025_00.jpg": photo(), "IMG_1.JPG": photo()}
+
+    code = cli.run(directories, output=output, reader=FakeReader(records), log_dir=tmp_path / "logs", now=NOW)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert contents(a) == {"2024-05-03_143025_00.jpg": "2024-05-03_143025_00.jpg", "2024-05-03_143025_01.jpg": "IMG_1.JPG"}
+    assert "Summary: 1 moved, 0 renamed, 1 unchanged" in out

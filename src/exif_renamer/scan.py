@@ -104,13 +104,13 @@ def scan_directory(directory: Path) -> DirectoryScan:
     return _scan_entries(directory)[0]
 
 
-def scan_tree(root: Path, *, recursive: bool) -> TreeScan:
+def scan_tree(root: Path, *, recursive: bool, exclude: tuple[int, int] | None = None) -> TreeScan:
     """Scan root, and with recursive every real subdirectory below it.
 
     Each directory is listed exactly once. Symlinked, hidden, and
-    library-package directories are never entered. A directory that cannot be
-    listed becomes a ScanError and its subtree is skipped; the rest of the
-    tree is still scanned.
+    library-package directories are never entered, nor is a subdirectory whose
+    (st_dev, st_ino) is exclude. A directory that cannot be listed becomes a
+    ScanError and its subtree is skipped; the rest of the tree is still scanned.
     """
     scans: list[DirectoryScan] = []
     errors: list[ScanError] = []
@@ -118,6 +118,8 @@ def scan_tree(root: Path, *, recursive: bool) -> TreeScan:
     stack = [root]
     while stack:
         directory = stack.pop()
+        if exclude is not None and directory != root and identity(directory) == exclude:
+            continue
         try:
             scan, descend, found = _scan_entries(directory)
         except OSError as exc:
@@ -134,7 +136,8 @@ def scan_tree(root: Path, *, recursive: bool) -> TreeScan:
     )
 
 
-def _identity(path: Path) -> tuple[int, int] | None:
+def identity(path: Path) -> tuple[int, int] | None:
+    """(st_dev, st_ino) of the directory at path, or None if it cannot be stat'ed."""
     try:
         info = os.stat(path)
     except OSError:
@@ -142,7 +145,9 @@ def _identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def scan_sources(roots: Sequence[Path], *, recursive: bool) -> tuple[SourceTree, ...]:
+def scan_sources(
+    roots: Sequence[Path], *, recursive: bool, exclude: tuple[int, int] | None = None
+) -> tuple[SourceTree, ...]:
     """Scan each resolved source root so that no directory is planned twice.
 
     Directories are identified by device and inode, so the same directory
@@ -151,17 +156,18 @@ def scan_sources(roots: Sequence[Path], *, recursive: bool) -> tuple[SourceTree,
     Roots are taken shallowest first, and a root an earlier scan already listed
     or failed to list is skipped. Because an alias can spell an ancestor deeper than its
     descendant, a later scan that lists an earlier root also replaces it.
+    No walk enters the exclude directory, though a root that is it is scanned.
     """
     listed: set[tuple[int, int]] = set()
     kept: list[tuple[tuple[int, int] | None, SourceTree]] = []
     for root in sorted(roots, key=lambda path: (len(path.parts), path)):
-        root_identity = _identity(root)
+        root_identity = identity(root)
         if root_identity in listed:
             continue
-        tree = scan_tree(root, recursive=recursive)
+        tree = scan_tree(root, recursive=recursive, exclude=exclude)
         attempted = [scan.directory for scan in tree.scans] + [error.path for error in tree.errors]
-        covered = {identity for path in attempted if (identity := _identity(path)) is not None}
-        kept = [(identity, source) for identity, source in kept if identity not in covered]
+        covered = {found for path in attempted if (found := identity(path)) is not None}
+        kept = [(kept_identity, source) for kept_identity, source in kept if kept_identity not in covered]
         kept.append((root_identity, SourceTree(root, tree)))
         listed |= covered
     return tuple(source for _, source in kept)

@@ -1,6 +1,6 @@
 # exif-renamer - Project Overview
 
-<!-- blueprint:source-hash 925460ba57a5605121ad89756028bc70c6dd8744b71aaae1438e68547b96dd4b -->
+<!-- blueprint:source-hash 064c0604793fdd3488baa8c5b232b1e59901712f3835d8a9afb130b938eb4cba -->
 
 > A safe, local Python CLI that renames photos and videos to
 > `YYYY-MM-DD_HHMMSS_NN.<ext>` from their embedded capture time, in place or

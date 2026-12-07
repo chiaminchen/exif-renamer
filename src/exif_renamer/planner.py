@@ -1,7 +1,7 @@
-"""Plan in-place renames for one directory: pairing, sequencing, idempotency."""
+"""Plan renames and consolidation transfers: pairing, sequencing, idempotency."""
 
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,7 +16,7 @@ LIVE_PHOTO_WINDOW = timedelta(seconds=3)
 
 @dataclass(frozen=True)
 class PlannedOperation:
-    operation: Literal["rename", "unchanged"]
+    operation: Literal["rename", "unchanged", "move", "copy"]
     source: Path
     target: Path
     capture_time: datetime
@@ -160,8 +160,15 @@ def _target_names(group: _Group, seq: int) -> list[str]:
     return [target_name(group.capture_time, seq, m.path.suffix) for m in group.members]
 
 
-def _assign_slots(groups: list[_Group], occupied: set[str], root: Path) -> dict[int, int]:
-    """Map id(group) to its _NN within each capture second."""
+def _assign_slots(
+    groups: list[_Group], occupied: set[str], roots: Mapping[Path, Path], destination: Path
+) -> dict[int, int]:
+    """Map id(group) to its _NN within each capture second.
+
+    roots maps each member directory to the source root its relative path is
+    measured from. Among exact claims, a group already in destination wins, so
+    a correctly named file there is never displaced by an incoming one.
+    """
 
     def is_free(group: _Group, seq: int) -> bool:
         return all(name.casefold() not in occupied for name in _target_names(group, seq))
@@ -171,7 +178,8 @@ def _assign_slots(groups: list[_Group], occupied: set[str], root: Path) -> dict[
         return (
             _subsec_fraction(rep.subsec),
             _name_key(rep),
-            rep.path.relative_to(root).as_posix(),
+            rep.path.relative_to(roots[rep.path.parent]).as_posix(),
+            rep.path.as_posix(),
         )
 
     seqs: dict[int, int] = {}
@@ -184,7 +192,11 @@ def _assign_slots(groups: list[_Group], occupied: set[str], root: Path) -> dict[
         unclaimed = []
         claim_order = sorted(
             second_groups,
-            key=lambda g: (not any(_is_exact(m, g.capture_time) for m in g.members), order(g)),
+            key=lambda g: (
+                not any(_is_exact(m, g.capture_time) for m in g.members),
+                g.members[0].path.parent != destination,
+                order(g),
+            ),
         )
         for group in claim_order:
             claim = _claim(group)
@@ -202,6 +214,48 @@ def _assign_slots(groups: list[_Group], occupied: set[str], root: Path) -> dict[
     return seqs
 
 
+def _single_directory(captures: Sequence[CaptureInfo]) -> Path:
+    directories = {info.path.parent for info in captures}
+    if len(directories) > 1:
+        raise ValueError(f"Captures span several directories: {sorted(map(str, directories))}")
+    return directories.pop()
+
+
+def _plan(
+    captures: Sequence[CaptureInfo],
+    groups: list[_Group],
+    *,
+    destination: Path,
+    existing_names: Collection[str],
+    roots: Mapping[Path, Path],
+    transfer: Literal["move", "copy"] | None,
+) -> DirectoryPlan:
+    planned = {id(m) for g in groups for m in g.members}
+    # Names of files being planned in the destination itself are freed by their renames.
+    planned_names = {m.path.name.casefold() for g in groups for m in g.members if m.path.parent == destination}
+    occupied = {name.casefold() for name in existing_names} - planned_names
+    seqs = _assign_slots(groups, occupied, roots, destination)
+
+    operations = []
+    for group in groups:
+        seq = seqs[id(group)]
+        for member in group.members:
+            target = destination / target_name(group.capture_time, seq, member.path.suffix)
+            if member.path.parent != destination:
+                operation = transfer
+            else:
+                operation = "unchanged" if target.name == member.path.name else "rename"
+            operations.append(PlannedOperation(operation, member.path, target, group.capture_time, seq))
+    operations.sort(key=lambda op: op.target.name)
+
+    skipped = tuple(
+        SkippedFile(info.path, "error" if info.status == "error" else "missing_metadata", info.error)
+        for info in captures
+        if id(info) not in planned
+    )
+    return DirectoryPlan(tuple(operations), skipped)
+
+
 def plan_directory(
     captures: Sequence[CaptureInfo],
     *,
@@ -213,32 +267,44 @@ def plan_directory(
     existing_names lists every entry in the directory; names of files outside
     the plan are never used as targets.
     """
-    directories = {info.path.parent for info in captures}
-    if len(directories) > 1:
-        raise ValueError(f"Captures span several directories: {sorted(map(str, directories))}")
     if not captures:
         return DirectoryPlan((), ())
-    directory = directories.pop()
-    root = source_root if source_root is not None else directory
-
-    groups = _build_groups(captures)
-    planned = {id(m) for g in groups for m in g.members}
-    planned_names = {m.path.name.casefold() for g in groups for m in g.members}
-    occupied = {name.casefold() for name in existing_names} - planned_names
-    seqs = _assign_slots(groups, occupied, root)
-
-    operations = []
-    for group in groups:
-        seq = seqs[id(group)]
-        for member in group.members:
-            target = directory / target_name(group.capture_time, seq, member.path.suffix)
-            operation = "unchanged" if target.name == member.path.name else "rename"
-            operations.append(PlannedOperation(operation, member.path, target, group.capture_time, seq))
-    operations.sort(key=lambda op: op.target.name)
-
-    skipped = tuple(
-        SkippedFile(info.path, "error" if info.status == "error" else "missing_metadata", info.error)
-        for info in captures
-        if id(info) not in planned
+    directory = _single_directory(captures)
+    roots = {directory: source_root if source_root is not None else directory}
+    return _plan(
+        captures,
+        _build_groups(captures),
+        destination=directory,
+        existing_names=existing_names,
+        roots=roots,
+        transfer=None,
     )
-    return DirectoryPlan(tuple(operations), skipped)
+
+
+def plan_consolidation(
+    directories: Sequence[tuple[Sequence[CaptureInfo], Path]],
+    *,
+    destination: Path,
+    existing_names: Collection[str],
+    transfer: Literal["move", "copy"],
+) -> DirectoryPlan:
+    """Plan moving or copying every source directory's captures into destination.
+
+    Each entry is one directory's captures and the source root it was scanned
+    from. Pairing stays within a directory; _NN slots are shared by all of
+    them. existing_names lists destination's entries; files already in
+    destination that are planned (destination is also a source) are renamed
+    in place, and every other existing name is never a target.
+    """
+    captures: list[CaptureInfo] = []
+    groups: list[_Group] = []
+    roots: dict[Path, Path] = {}
+    for directory_captures, source_root in directories:
+        if not directory_captures:
+            continue
+        roots[_single_directory(directory_captures)] = source_root
+        captures.extend(directory_captures)
+        groups.extend(_build_groups(directory_captures))
+    return _plan(
+        captures, groups, destination=destination, existing_names=existing_names, roots=roots, transfer=transfer
+    )

@@ -313,3 +313,45 @@ def test_unreadable_child_given_with_its_recursive_ancestor_is_attempted_once(ne
 
     assert [source.root for source in sources] == [trip]
     assert [error.path for error in sources[0].tree.errors] == [day1]
+
+
+def identity(path):
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+@pytest.fixture
+def with_dest(nested):
+    dest = nested / "trip" / "all"
+    (dest / "sub").mkdir(parents=True)
+    touch(dest, "2024-05-03_143025_00.jpg")
+    touch(dest / "sub", "IMG_9.JPG")
+    return dest
+
+
+def test_destination_inside_recursive_source_is_not_scanned(nested, with_dest):
+    trip = nested / "trip"
+
+    sources = scan_sources([trip], recursive=True, exclude=identity(with_dest))
+
+    assert scanned(sources) == [(trip, [trip, trip / "day1"])]
+    assert all(path.parent not in (with_dest, with_dest / "sub") for scan in sources[0].tree.scans for path in scan.media)
+
+
+def test_destination_given_as_its_own_recursive_source_is_scanned(nested, with_dest):
+    trip = nested / "trip"
+
+    sources = scan_sources([trip, with_dest], recursive=True, exclude=identity(with_dest))
+
+    assert scanned(sources) == [
+        (trip, [trip, trip / "day1"]),
+        (with_dest, [with_dest, with_dest / "sub"]),
+    ]
+
+
+def test_no_exclusion_keeps_current_results(nested, with_dest):
+    trip = nested / "trip"
+
+    sources = scan_sources([trip], recursive=True, exclude=None)
+
+    assert scanned(sources) == [(trip, [trip, with_dest, with_dest / "sub", trip / "day1"])]

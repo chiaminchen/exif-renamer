@@ -1,13 +1,14 @@
 """Command-line entry point: scan, resolve, plan, then preview or rename."""
 
 import argparse
+import os
 import sys
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO
 
 from exif_renamer.capture import CaptureInfo, Reader, resolve_captures
 from exif_renamer.executor import (
@@ -16,10 +17,28 @@ from exif_renamer.executor import (
     RenameLog,
     RenameLogError,
     execute_renames,
+    execute_transfers,
 )
 from exif_renamer.exiftool import ExiftoolError, ExiftoolNotFoundError, ensure_exiftool, read_metadata
-from exif_renamer.planner import DirectoryPlan, PlannedOperation, SkippedFile, plan_directory
-from exif_renamer.scan import SourceTree, TreeScan, library_containing, match_sidecars, scan_sources
+from exif_renamer.planner import (
+    DirectoryPlan,
+    PlannedOperation,
+    SkippedFile,
+    plan_consolidation,
+    plan_directory,
+)
+from exif_renamer.scan import (
+    SourceTree,
+    TreeScan,
+    identity,
+    library_containing,
+    match_sidecars,
+    scan_directory,
+    scan_sources,
+)
+
+LABELS = {"rename": "in-place", "move": "move", "copy": "copy"}
+PAST = {"rename": "renamed", "move": "moved", "copy": "copied"}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -28,8 +47,12 @@ def _parser() -> argparse.ArgumentParser:
         description="Rename photos and videos to YYYY-MM-DD_HHMMSS_NN.<ext> from capture time.",
     )
     parser.add_argument(
-        "directories", nargs="+", type=Path, metavar="directory", help="directories to rename in place"
+        "directories", nargs="+", type=Path, metavar="directory", help="source directories"
     )
+    parser.add_argument(
+        "-o", "--output", type=Path, metavar="DEST", help="move every source's media into DEST"
+    )
+    parser.add_argument("--copy", action="store_true", help="copy instead of move; requires -o")
     parser.add_argument(
         "-r", "--recursive", action="store_true", help="also rename inside every subdirectory"
     )
@@ -64,33 +87,52 @@ def _print_skipped(plan: DirectoryPlan, out: TextIO, err: TextIO) -> int:
     return errors
 
 
-def _execute(renames: list[PlannedOperation], log_dir: Path, now: datetime, err: TextIO):
+@dataclass(frozen=True)
+class _Executed:
+    log_path: Path
+    done: list[PlannedOperation]
+    failures: list[RenameError]
+    not_attempted: int
+
+
+def _execute(operations: list[PlannedOperation], log_dir: Path, now: datetime, err: TextIO) -> _Executed | None:
+    """Run renames per directory, then transfers; renames first so names they free are free."""
     try:
         log = RenameLog.create(log_dir, now)
     except RenameLogError as exc:
         print(f"error: {exc}", file=err)
         return None
     by_directory: dict[Path, list[PlannedOperation]] = defaultdict(list)
-    for op in renames:
-        by_directory[op.source.parent].append(op)
-    renamed: list[PlannedOperation] = []
-    errors: list[RenameError] = []
+    for op in operations:
+        if op.operation == "rename":
+            by_directory[op.source.parent].append(op)
+    done: list[PlannedOperation] = []
+    failures: list[RenameError] = []
     try:
         # execute_renames resolves name clashes within one directory only.
         for directory in sorted(by_directory):
             result = execute_renames(by_directory[directory], log)
-            renamed.extend(result.renamed)
-            errors.extend(result.errors)
+            done.extend(result.renamed)
+            failures.extend(result.errors)
+        transfers = execute_transfers(operations, log)
+        done.extend(transfers.transferred)
+        failures.extend(transfers.errors)
     finally:
         log.close()
-    return log.path, renamed, errors
+    completed = set(done)
+    return _Executed(log.path, [op for op in operations if op in completed], failures, transfers.not_attempted)
+
+
+def _by_directory(captures: list[CaptureInfo]) -> dict[Path, list[CaptureInfo]]:
+    by_directory: dict[Path, list[CaptureInfo]] = defaultdict(list)
+    for info in captures:
+        by_directory[info.path.parent].append(info)
+    return by_directory
 
 
 def _plan_sources(sources: Sequence[SourceTree], captures: list[CaptureInfo]) -> DirectoryPlan:
     """Plan each directory on its own so _NN slots never cross directories."""
-    by_directory: dict[Path, list[CaptureInfo]] = defaultdict(list)
-    for info in captures:
-        by_directory[info.path.parent].append(info)
+    by_directory = _by_directory(captures)
     operations: list[PlannedOperation] = []
     skipped: list[SkippedFile] = []
     for source in sources:
@@ -101,6 +143,33 @@ def _plan_sources(sources: Sequence[SourceTree], captures: list[CaptureInfo]) ->
             operations.extend(plan.operations)
             skipped.extend(plan.skipped)
     return DirectoryPlan(tuple(operations), tuple(skipped))
+
+
+def _plan_consolidation(
+    sources: Sequence[SourceTree],
+    captures: list[CaptureInfo],
+    destination: Path,
+    existing_names: Sequence[str],
+    transfer: Literal["move", "copy"],
+) -> DirectoryPlan:
+    by_directory = _by_directory(captures)
+    directories = [
+        (by_directory[scan.directory], source.root) for source in sources for scan in source.tree.scans
+    ]
+    return plan_consolidation(
+        directories, destination=destination, existing_names=existing_names, transfer=transfer
+    )
+
+
+def _destination(sources: Sequence[SourceTree], output: Path, dest_identity: tuple[int, int] | None) -> Path:
+    """The destination path; a scanned source that is the destination lends its spelling.
+
+    Only a kept source counts: its spelling is the one its scanned files carry.
+    """
+    destination = output.resolve()
+    if dest_identity is None:
+        return destination
+    return next((source.root for source in sources if identity(source.root) == dest_identity), destination)
 
 
 def _merge(sources: Sequence[SourceTree]) -> TreeScan:
@@ -116,6 +185,8 @@ def _merge(sources: Sequence[SourceTree]) -> TreeScan:
 def run(
     directories: Sequence[Path],
     *,
+    output: Path | None = None,
+    copy: bool = False,
     recursive: bool = False,
     dry_run: bool = False,
     assume_video_local: bool = False,
@@ -126,11 +197,14 @@ def run(
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
-    """Rename directories (and with recursive, their subtrees) in place; return the exit code."""
+    """Rename sources in place, or with output consolidate them into it; return the exit code."""
     out = out or sys.stdout
     err = err or sys.stderr
+    transfer: Literal["move", "copy"] | None = None if output is None else ("copy" if copy else "move")
+    roots = [directory.resolve() for directory in directories]
+    dest_identity = None if output is None else identity(output.resolve())
     try:
-        sources = scan_sources([directory.resolve() for directory in directories], recursive=recursive)
+        sources = scan_sources(roots, recursive=recursive, exclude=dest_identity)
         tree = _merge(sources)
         captures = resolve_captures(
             [path for scan in tree.scans for path in scan.media],
@@ -142,18 +216,34 @@ def run(
         print(f"error: {exc}", file=err)
         return 1
 
-    plan = _plan_sources(sources, captures)
-    renames = [op for op in plan.operations if op.operation == "rename"]
-    if dry_run:
-        return _report(_Outcome(plan, tree, renames, (), None, dry_run), out, err)
+    destination = None if output is None else _destination(sources, output, dest_identity)
+    if destination is None or transfer is None:
+        plan = _plan_sources(sources, captures)
+    else:
+        try:
+            existing = scan_directory(destination).existing_names if dest_identity is not None else ()
+        except OSError as exc:
+            print(f"error: {destination}: {exc.strerror or exc}", file=err)
+            return 1
+        plan = _plan_consolidation(sources, captures, destination, existing, transfer)
 
-    executed = _execute(renames, log_dir, now or datetime.now(), err)
+    operations = [op for op in plan.operations if op.operation != "unchanged"]
+    if dry_run:
+        return _report(_Outcome(plan, tree, operations, (), None, dry_run, transfer), out, err)
+
+    if destination is not None:
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"error: cannot create output directory {destination}: {exc.strerror or exc}", file=err)
+            return 1
+    executed = _execute(operations, log_dir, now or datetime.now(), err)
     if executed is None:
         return 1
-    log_path, renamed_ops, failures = executed
-    renamed = set(renamed_ops)
-    done = [op for op in renames if op in renamed]
-    return _report(_Outcome(plan, tree, done, failures, log_path, dry_run), out, err)
+    outcome = _Outcome(
+        plan, tree, executed.done, executed.failures, executed.log_path, dry_run, transfer, executed.not_attempted
+    )
+    return _report(outcome, out, err)
 
 
 @dataclass(frozen=True)
@@ -164,15 +254,21 @@ class _Outcome:
     failures: Sequence[RenameError]
     log_path: Path | None
     dry_run: bool
+    transfer: Literal["move", "copy"] | None = None
+    not_attempted: int = 0
 
 
 def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
     """Print per-file lines, warnings, and the summary; return the exit code."""
-    label = "[in-place, dry-run]" if outcome.dry_run else "[in-place]"
+    suffix = ", dry-run" if outcome.dry_run else ""
     for op in outcome.done:
-        print(f"{label} {op.source} -> {op.target}", file=out)
+        print(f"[{LABELS[op.operation]}{suffix}] {op.source} -> {op.target}", file=out)
     for failure in outcome.failures:
         print(f"error: {failure.source} -> {failure.target}: {failure.message}", file=err)
+    if outcome.not_attempted:
+        print(
+            f"error: stopped after fatal I/O error; {outcome.not_attempted} transfers not attempted", file=err
+        )
     for scan_error in outcome.tree.errors:
         print(f"error: {scan_error.path}: {scan_error.message}", file=err)
     read_errors = _print_skipped(outcome.plan, out, err)
@@ -186,9 +282,14 @@ def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
     missing = len(outcome.plan.skipped) - read_errors
     errors = read_errors + len(outcome.failures) + len(outcome.tree.errors)
     ignored = sum(scan.ignored for scan in outcome.tree.scans)
-    verb = "would rename" if outcome.dry_run else "renamed"
+    kinds = ["rename"] if outcome.transfer is None else [outcome.transfer, "rename"]
+    counts = ", ".join(
+        f"{sum(op.operation == kind for op in outcome.done)} "
+        + (f"would {kind}" if outcome.dry_run else PAST[kind])
+        for kind in kinds
+    )
     print(
-        f"Summary: {len(outcome.done)} {verb}, {unchanged} unchanged, "
+        f"Summary: {counts}, {unchanged} unchanged, "
         f"{missing} skipped (missing metadata), {ignored} ignored, {errors} errors",
         file=out,
     )
@@ -197,12 +298,20 @@ def _report(outcome: _Outcome, out: TextIO, err: TextIO) -> int:
     return 1 if errors else 0
 
 
-def _preflight(directories: Sequence[Path]) -> str | None:
-    """The first reason, in argument order, that a source cannot be used."""
+def _preflight(directories: Sequence[Path], output: Path | None, copy: bool) -> str | None:
+    """The first reason, sources in argument order then options, that the run cannot start."""
     for directory in directories:
         if not directory.is_dir():
             return f"not a directory: {directory}"
         library = library_containing(directory)
+        if library is not None:
+            return f"refusing to rename inside application library: {library}"
+    if copy and output is None:
+        return "--copy requires -o/--output"
+    if output is not None:
+        if os.path.lexists(output) and not output.is_dir():
+            return f"output is not a directory: {output}"
+        library = library_containing(output)
         if library is not None:
             return f"refusing to rename inside application library: {library}"
     return None
@@ -211,11 +320,13 @@ def _preflight(directories: Sequence[Path]) -> str | None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    problem = _preflight(args.directories)
+    problem = _preflight(args.directories, args.output, args.copy)
     if problem is not None:
         parser.error(problem)
     return run(
         [directory.resolve() for directory in args.directories],
+        output=args.output,
+        copy=args.copy,
         recursive=args.recursive,
         dry_run=args.dry_run,
         assume_video_local=args.assume_video_local,

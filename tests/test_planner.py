@@ -6,7 +6,7 @@ import pytest
 
 from exif_renamer.capture import CaptureInfo
 from exif_renamer.media import media_kind
-from exif_renamer.planner import SkippedFile, plan_directory
+from exif_renamer.planner import SkippedFile, plan_consolidation, plan_directory
 
 D = Path("/photos/trip")
 T = datetime(2026, 5, 3, 14, 30, 25)
@@ -236,3 +236,132 @@ def test_replanning_renamed_files_changes_nothing():
     assert {op.operation for op in second.operations} == {"unchanged"}
     assert sorted(op.target for op in second.operations) == sorted(renamed.values())
     assert len(set(renamed.values())) == len(renamed)
+
+
+# --- consolidation ---
+
+DEST = Path("/photos/all")
+A = Path("/photos/a")
+B = Path("/photos/b")
+
+
+def consolidate(*directories, existing=(), transfer="move"):
+    entries = [(captures, root) for captures, root in directories]
+    return plan_consolidation(entries, destination=DEST, existing_names=existing, transfer=transfer)
+
+
+def moves(result):
+    return {(op.source.parent.name, op.source.name): (op.operation, op.target) for op in result.operations}
+
+
+def test_consolidation_shares_one_slot_space_across_directories():
+    result = consolidate(
+        ([cap("IMG_2.JPG", directory=B)], B),
+        ([cap("IMG_1.JPG", directory=A)], A),
+    )
+    assert moves(result) == {
+        ("a", "IMG_1.JPG"): ("move", DEST / "2026-05-03_143025_00.jpg"),
+        ("b", "IMG_2.JPG"): ("move", DEST / "2026-05-03_143025_01.jpg"),
+    }
+
+
+def test_consolidation_orders_same_name_by_relative_then_absolute_path():
+    result = consolidate(
+        ([cap("IMG_1.JPG", directory=B / "x")], B),
+        ([cap("IMG_1.JPG", directory=A / "y")], A),
+        ([cap("IMG_1.JPG", directory=A / "x")], A),
+    )
+    order = [op.source for op in result.operations]
+    assert order == [A / "x" / "IMG_1.JPG", B / "x" / "IMG_1.JPG", A / "y" / "IMG_1.JPG"]
+
+
+def test_consolidation_never_targets_names_in_destination():
+    result = consolidate(
+        ([cap("IMG_1.JPG", directory=A), cap("IMG_2.JPG", directory=A)], A),
+        existing=["2026-05-03_143025_00.jpg", "2026-05-03_143025_01.JPG"],
+    )
+    assert sorted(op.target.name for op in result.operations) == [
+        "2026-05-03_143025_02.jpg",
+        "2026-05-03_143025_03.jpg",
+    ]
+
+
+def test_consolidation_formatted_source_keeps_its_slot_when_free():
+    result = consolidate(([cap("2026-05-03_143025_04.jpg", directory=A)], A))
+    assert moves(result) == {("a", "2026-05-03_143025_04.jpg"): ("move", DEST / "2026-05-03_143025_04.jpg")}
+
+
+def test_consolidation_formatted_source_moves_on_when_slot_is_taken():
+    result = consolidate(
+        ([cap("2026-05-03_143025_00.jpg", directory=A)], A),
+        existing=["2026-05-03_143025_00.jpg"],
+    )
+    assert [op.target.name for op in result.operations] == ["2026-05-03_143025_01.jpg"]
+
+
+def test_consolidation_pairs_only_within_a_directory():
+    result = consolidate(
+        ([cap("DSC1.ARW", directory=A), cap("DSC1.JPG", directory=A)], A),
+        ([cap("DSC1.JPG", directory=B)], B),
+    )
+    assert moves(result) == {
+        ("a", "DSC1.ARW"): ("move", DEST / "2026-05-03_143025_00.arw"),
+        ("a", "DSC1.JPG"): ("move", DEST / "2026-05-03_143025_00.jpg"),
+        ("b", "DSC1.JPG"): ("move", DEST / "2026-05-03_143025_01.jpg"),
+    }
+
+
+def test_destination_source_files_are_renamed_others_copied():
+    result = consolidate(
+        ([cap("IMG_9.JPG", directory=DEST), cap("2026-05-03_143026_00.jpg", T + timedelta(seconds=1), directory=DEST)],
+         DEST),
+        ([cap("IMG_1.JPG", directory=A)], A),
+        existing=["IMG_9.JPG", "2026-05-03_143026_00.jpg", "notes.txt"],
+        transfer="copy",
+    )
+    assert moves(result) == {
+        ("a", "IMG_1.JPG"): ("copy", DEST / "2026-05-03_143025_00.jpg"),
+        ("all", "IMG_9.JPG"): ("rename", DEST / "2026-05-03_143025_01.jpg"),
+        ("all", "2026-05-03_143026_00.jpg"): ("unchanged", DEST / "2026-05-03_143026_00.jpg"),
+    }
+
+
+def test_destination_source_rename_frees_its_name_for_others():
+    result = consolidate(
+        ([cap("2026-05-03_143025_00.jpg", T + timedelta(seconds=5), directory=DEST)], DEST),
+        ([cap("IMG_1.JPG", directory=A)], A),
+        existing=["2026-05-03_143025_00.jpg"],
+    )
+    assert moves(result) == {
+        ("a", "IMG_1.JPG"): ("move", DEST / "2026-05-03_143025_00.jpg"),
+        ("all", "2026-05-03_143025_00.jpg"): ("rename", DEST / "2026-05-03_143030_00.jpg"),
+    }
+
+
+def test_consolidation_reports_skipped_files():
+    missing = cap("IMG_1.JPG", status="missing_metadata", directory=A)
+    broken = cap("IMG_2.JPG", status="error", error="boom", directory=B)
+    result = consolidate(([missing], A), ([broken], B))
+    assert result.operations == ()
+    assert result.skipped == (
+        SkippedFile(A / "IMG_1.JPG", "missing_metadata"),
+        SkippedFile(B / "IMG_2.JPG", "error", "boom"),
+    )
+
+
+def test_consolidation_rejects_captures_spanning_directories():
+    with pytest.raises(ValueError):
+        consolidate(([cap("IMG_1.JPG", directory=A), cap("IMG_2.JPG", directory=B)], A))
+
+
+def test_destination_file_keeps_its_exact_name_over_an_incoming_one():
+    exact = "2026-05-03_143025_00.jpg"
+    result = consolidate(
+        ([cap(exact, directory=A)], A),
+        ([cap(exact, directory=DEST)], DEST),
+        existing=[exact],
+    )
+    assert moves(result) == {
+        ("all", exact): ("unchanged", DEST / exact),
+        ("a", exact): ("move", DEST / "2026-05-03_143025_01.jpg"),
+    }
