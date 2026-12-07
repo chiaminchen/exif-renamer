@@ -13,9 +13,12 @@ for optional tool settings.
 
 ## What this is
 
-A command-line tool that renames photo files based on their EXIF metadata.
-
-> TODO: confirm the exact purpose and naming rules in `blueprint/project-plan.md`.
+A local macOS command-line tool that renames photos and videos to
+`YYYY-MM-DD_HHMMSS_NN.<ext>` from their embedded capture time (EXIF, XMP, or
+QuickTime metadata read with `exiftool`). It renames folders in place or
+consolidates several folders into one destination, and never overwrites a
+file. See `README.md` for usage and `blueprint/project-plan.md` for the naming,
+pairing, duplicate, and safety rules.
 
 This project is built with the **AI Blueprint**, a workflow layer, not an
 app skeleton. To start a new project, scaffold the app first in an empty folder
