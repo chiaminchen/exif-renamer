@@ -1,6 +1,6 @@
 # exif-renamer - Project Overview
 
-<!-- blueprint:source-hash 064c0604793fdd3488baa8c5b232b1e59901712f3835d8a9afb130b938eb4cba -->
+<!-- blueprint:source-hash 1f278217b82fee9152920d42e0ebe97e2f9b1efec8adcc9c4a369ace3e5a5d4f -->
 
 > A safe, local Python CLI that renames photos and videos to
 > `YYYY-MM-DD_HHMMSS_NN.<ext>` from their embedded capture time, in place or
@@ -60,10 +60,17 @@ which together deliver the first end-to-end CLI slice.
 
 5. **Recursive mode and filesystem hardening** - `-r`, per-directory `_NN`
    scope, skip hidden/`._*`/symlinks, reliable exit codes on partial errors.
-6. **Multi-folder input, consolidation, and duplicate detection** - multiple
-   sources, `-o <dest>` (move default, `--copy`), preflight validation, path
-   dedup, overlap handling, size-then-SHA-256 duplicate skipping, cross-device
-   transfers, moves/copies recorded in the log.
+6. **Multi-folder input, consolidation, and duplicate detection** - split into:
+   - **6a. Multi-folder in-place input and preflight validation** - several
+     sources, per-directory `_NN`, `Path.resolve()` dedup (nested dirs under
+     `-r`), every source validated before any change.
+   - **6b. Consolidation mode with move/copy and cross-device transfers** -
+     `-o <dest>` (move default, `--copy`), one global `_NN` space, overlap
+     handling, never-overwrite transfers (temp file + `shutil.copy2`, source
+     unlinked only after success, halt on fatal I/O), `move`/`copy` log rows.
+   - **6c. Consolidation duplicate detection** - size-then-SHA-256 index of
+     `<dest>` and sources, duplicate precedence, `skipped (duplicate)` with no
+     slot, surviving paired sibling reuses the duplicate's `_NN` when free.
 7. **Documentation and packaging polish** - complete `README.md` and
    `pyproject.toml` metadata for `uv build` and `uv tool install .`.
 
@@ -258,13 +265,16 @@ filename date parsing, date-based folders.
 
 ## Open questions
 
-- Feature 2 (completed) still implements the earlier naive-video default and
-  the `assume_video_utc` parameter; the plan now requires the UTC default with
-  `--assume-video-local`. This needs a `/fix` before feature 4 wires the flags.
 - `build-plan.md` item 2 still names `--assume-video-utc`; it is kept as the
-  record of what was built and is superseded by `project-plan.md`.
+  record of what was built and is superseded by `project-plan.md`
+  (`--assume-video-local`, UTC default).
+- Duplicate slot reuse: `project-plan.md` §3 rule 5 covers only a duplicate of
+  an existing formatted `<dest>` file. Feature 6c, by the user's decision, also
+  reuses the slot of a planned keeper (another source batch, or a
+  `<dest>`-as-source file being renamed), and adds absolute path as the final
+  precedence tie-break. The plan text has not been updated to match.
 - The rename log records completed operations only. A crash between the two
   phases of a two-phase rename can leave a temporary name that the log does not
   show; the plans do not say how it is reported or recovered.
 - Milestone 1 is titled "single-folder", while the CLI contract accepts
-  multiple directories; multi-folder input lands in feature 6.
+  multiple directories; multi-folder input landed in feature 6a.
