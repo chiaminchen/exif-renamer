@@ -200,15 +200,19 @@ camera files, and messaging-app downloads (such as LINE) from the terminal.
      - Precedence when byte-identical duplicates exist: an existing file in
        `<dest>` always wins; within a source batch, prefer a copy with real
        embedded capture metadata over an `--fallback-mtime` copy, then prefer
-       the earlier timestamp, then deterministic relative source path order.
+       the earlier timestamp, then deterministic relative source path order,
+       then absolute path.
      - Skip exact duplicates as `skipped (duplicate)`, leave the source file
        untouched (never delete duplicates automatically), and do not allocate a
        new `_NN` slot.
      - If one member of a paired group (such as `RAW` + `JPG` or Live Photo) is
-       skipped as a duplicate against an existing formatted file in `<dest>`,
-       the remaining non-duplicate sibling may align to that duplicate's `_NN`
-       slot when that extension is unoccupied in `<dest>`, otherwise it receives
-       the next free `_NN` slot.
+       skipped as a duplicate, the remaining sibling keeps the group's capture
+       time and aligns to the kept copy's `_NN` when the kept copy has the same
+       capture second and every surviving member's name at that `_NN` is free;
+       otherwise it receives the next free `_NN` slot. The kept copy's `_NN`
+       comes from its canonical name when it is an existing file in `<dest>`,
+       or from its planned slot when it is itself being transferred or renamed
+       in this run.
 
 6. **Multi-folder preflight validation, overlap protection, and filesystem safety**
    - **Preflight validation**: Before modifying any files, verify all source

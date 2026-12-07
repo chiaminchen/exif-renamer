@@ -1,6 +1,6 @@
 # exif-renamer - Project Overview
 
-<!-- blueprint:source-hash 1f278217b82fee9152920d42e0ebe97e2f9b1efec8adcc9c4a369ace3e5a5d4f -->
+<!-- blueprint:source-hash 54ae8944e03e360d6d7e86ed0a1b5be37665918d0e94ce17f29b2bca2ecfe050 -->
 
 > A safe, local Python CLI that renames photos and videos to
 > `YYYY-MM-DD_HHMMSS_NN.<ext>` from their embedded capture time, in place or
@@ -138,10 +138,13 @@ which together deliver the first end-to-end CLI slice.
   `<dest>` stay untouched unless `<dest>` is also a source.
 - **Duplicates (consolidation only):** index `<dest>` and sources by byte size,
   SHA-256 only on size matches. Precedence: existing `<dest>` file, then real
-  metadata over `--fallback-mtime`, then earlier timestamp, then relative path.
-  Skip as `skipped (duplicate)`, never delete, allocate no slot. A surviving
-  paired sibling may reuse the duplicate's `_NN` when that extension is free in
-  `<dest>`, otherwise it takes the next free slot.
+  metadata over `--fallback-mtime`, then earlier timestamp, then relative path,
+  then absolute path. Skip as `skipped (duplicate)`, never delete, allocate no
+  slot. A surviving paired sibling keeps the group's capture time and reuses
+  the kept copy's `_NN` when it is in the same second and every surviving name
+  there is free, otherwise it takes the next free slot. The kept copy's `_NN`
+  is its canonical name's for an existing `<dest>` file, or its planned slot
+  when it is itself transferred or renamed in this run.
 - **Preflight:** sources exist and are directories; `--output` is not an
   existing non-directory; `--copy` requires `-o`. Sources deduplicated via
   `Path.resolve()`, including nested dirs under `-r`.
@@ -268,11 +271,6 @@ filename date parsing, date-based folders.
 - `build-plan.md` item 2 still names `--assume-video-utc`; it is kept as the
   record of what was built and is superseded by `project-plan.md`
   (`--assume-video-local`, UTC default).
-- Duplicate slot reuse: `project-plan.md` §3 rule 5 covers only a duplicate of
-  an existing formatted `<dest>` file. Feature 6c, by the user's decision, also
-  reuses the slot of a planned keeper (another source batch, or a
-  `<dest>`-as-source file being renamed), and adds absolute path as the final
-  precedence tie-break. The plan text has not been updated to match.
 - The rename log records completed operations only. A crash between the two
   phases of a two-phase rename can leave a temporary name that the log does not
   show; the plans do not say how it is reported or recovered.
