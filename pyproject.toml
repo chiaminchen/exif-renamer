@@ -1,7 +1,7 @@
 [project]
 name = "exif-renamer"
 version = "0.1.0"
-description = "Add your description here"
+description = "Rename photos and videos to YYYY-MM-DD_HHMMSS_NN.<ext> from their embedded capture time."
 readme = "README.md"
 authors = [
     { name = "chiaminchen", email = "chen.chiamin@gmail.com" }
